@@ -1,0 +1,20 @@
+# 개인 설정, 접속 정보, 실행 기록
+/.env*
+!/.env.example
+/local/
+/.local/
+/run/
+/access-response*.json
+/provisioning*.json
+/order-eai-issued.xml
+*.db
+*.log
+
+# 빌드와 개발 도구
+/.gradle/
+/build/
+/target/
+/.idea/
+/.vscode/
+*.iml
+.DS_Store

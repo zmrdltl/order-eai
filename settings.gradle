@@ -1,0 +1,7 @@
+rootProject.name = 'order-eai'
+
+def minimum = Runtime.Version.parse('17.0.21.1')
+def jdk = Runtime.version()
+if (jdk.feature() != minimum.feature() || jdk.pre().isPresent() || jdk.compareToIgnoreOptional(minimum) < 0) {
+    throw new GradleException("JAVA_HOME에 JDK 17 정식 버전 ${minimum} 이상을 지정하세요.")
+}
