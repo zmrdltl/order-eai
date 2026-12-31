@@ -7,4 +7,5 @@ public record ApiResponse(
         String status,
         String message,
         String receipt,
-        @SerializedName("batch") OrderResult orderResult) {}
+        @SerializedName("batch") OrderResult orderResult,
+        String reportAction) {}

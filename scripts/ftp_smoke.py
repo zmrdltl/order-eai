@@ -147,10 +147,12 @@ def measure_endpoints(work, options, drop):
             headers = {'Idempotency-Key': f'export-load-{n}'}
             code, result = timed('POST_exports_new', 'POST', '/exports', headers=headers)
             assert code == 201 and result['status'] == 'SENT'
+            assert result['reportAction'] == 'GENERATED'
             receipt = result['receipt']
             reports.add(receipt)
             code, replay = timed('POST_exports_replay', 'POST', '/exports', headers=headers)
             assert code == 200 and replay['status'] == 'SENT' and replay['receipt'] == receipt
+            assert replay['reportAction'] == 'REPLAYED'
 
     files = set(drop.iterdir()) - existing
     assert len(files) == len(reports) == 20
@@ -259,7 +261,7 @@ def run(work, database=None):
             code, uncertain = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-2'})
             assert lost_reply.is_set() and (code, uncertain['status']) == (409, 'UNCERTAIN')
             assert '재전송하지 말고' in uncertain['message']
-            assert '새로 보냈습니다' in job['message']
+            assert job['reportAction'] == 'RETRIED' and '처음 만든 CSV' in job['message']
             assert uncertain['receipt'] != job['receipt']
             assert commands.count('STOR') == 3
             # 업로드 후 목록 조회가 막힌 경우도 재시작해 같은 키로 확인한다.
@@ -286,6 +288,7 @@ def run(work, database=None):
             assert all(await_state(port, n, STATES[n]) == receipt for n, receipt in receipts.items())
             code, replay = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
             assert (code, replay['status'], replay['receipt']) == (200, 'SENT', job['receipt'])
+            assert replay['reportAction'] == 'REPLAYED'
             assert '다시 보내지 않았습니다' in replay['message']
             assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-2'}) == (409, uncertain)
             assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-3'}) == (409, unverified)

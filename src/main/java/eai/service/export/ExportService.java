@@ -14,7 +14,13 @@ public record ExportService(
         this(orders, journal, upload, "test", ignored -> {});
     }
 
-    public record Job(String receipt, State state, boolean created) {}
+    public enum Action {
+        GENERATED,
+        RETRIED,
+        REPLAYED
+    }
+
+    public record Job(String receipt, State state, Action action) {}
 
     public String receipt(String key) {
         if (!Receipt.validKey(key)) {
@@ -31,18 +37,21 @@ public record ExportService(
     private Job publish(ExportJournal entry, String receipt) throws IOException, SQLException {
         State current = entry.readState();
         return switch (current) {
-            case SENDING, SENT, UNCERTAIN -> new Job(receipt, current, false);
+            case SENDING, SENT, UNCERTAIN -> new Job(receipt, current, Action.REPLAYED);
             case PREPARING, READY -> {
-                byte[] data = entry.snapshot(current, () -> ReportCsv.create(orders, receipt, audit));
-                if (current == State.PREPARING) {
-                    audit.accept("export " + receipt + " SNAPSHOT_READY 회계 CSV 파일을 만들었습니다.");
+                // 파일을 쓴 직후 중단되면 PREPARING 상태에도 원본이 남아 있다.
+                if (current == State.READY || !entry.needsSnapshot()) {
+                    yield send(entry, receipt, entry.readSnapshot(), Action.RETRIED);
                 }
-                yield send(entry, receipt, data);
+                byte[] data = ReportCsv.create(orders, receipt, audit);
+                entry.writeSnapshot(data);
+                audit.accept("export " + receipt + " SNAPSHOT_READY 회계 CSV 파일을 만들었습니다.");
+                yield send(entry, receipt, data, Action.GENERATED);
             }
         };
     }
 
-    private Job send(ExportJournal entry, String receipt, byte[] data) throws IOException {
+    private Job send(ExportJournal entry, String receipt, byte[] data, Action action) throws IOException {
         entry.writeState(State.SENDING);
         audit.accept("export " + receipt + " SENDING 회계 파일 전송을 시작합니다.");
         State next;
@@ -56,6 +65,6 @@ public record ExportService(
             next = State.UNCERTAIN;
         }
         entry.writeState(next);
-        return new Job(receipt, next, true);
+        return new Job(receipt, next, action);
     }
 }

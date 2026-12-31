@@ -448,6 +448,45 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @Test
+    void reportRetryAndFreshQueryHaveDifferentResultsEvenWhenBothUpload() throws Exception {
+        stop();
+        var uploads = new java.util.ArrayList<String>();
+        open(
+                new ExportService(orders, journal, (id, bytes) -> {
+                    uploads.add(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                    return uploads.size() == 1 ? Upload.Outcome.NOT_STARTED : Upload.Outcome.SENT;
+                }),
+                journal.resolve("numbers"));
+        assertEquals(201, order(xml, "first").statusCode());
+        var failed = post("/exports", "", "Idempotency-Key", "before");
+        assertEquals(503, failed.statusCode());
+        assertTrue(failed.body().contains("READY"));
+        assertEquals(201, order(xml, "later").statusCode());
+
+        var retry = reportResult("before", 201, "RETRIED");
+        assertTrue(retry.get("message").getAsString().contains("처음"));
+        var replay = reportResult("before", 200, "REPLAYED");
+        assertEquals(retry.get("receipt"), replay.get("receipt"));
+        var fresh = reportResult("after", 201, "GENERATED");
+        assertNotEquals(retry.get("receipt"), fresh.get("receipt"));
+        assertEquals(3, uploads.size());
+        assertEquals(uploads.get(0), uploads.get(1));
+        assertFalse(uploads.get(1).contains(",A001,"));
+        assertTrue(uploads.get(2).contains(",A000,"));
+        assertTrue(uploads.get(2).contains(",A001,"));
+    }
+
+    private com.google.gson.JsonObject reportResult(String key, int expectedCode, String action) throws Exception {
+        var response = post("/exports", "", "Idempotency-Key", key);
+        assertEquals(expectedCode, response.statusCode());
+        var body = com.google.gson.JsonParser.parseString(response.body()).getAsJsonObject();
+        assertEquals("SENT", body.get("status").getAsString());
+        assertTrue(body.has("reportAction"));
+        assertEquals(action, body.get("reportAction").getAsString());
+        return body;
+    }
+
+    @Test
     void reportDataProblemIsTraceable() throws Exception {
         seed(new Order("Z001", null, null, null, null, null, "9"));
         var result = post("/exports", "", "Idempotency-Key", "missing");

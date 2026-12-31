@@ -97,7 +97,11 @@ class ExportServiceTest extends OrderTestSupport {
         };
         var responses = race(24, i -> new ExportService(orders, journal, upload).request("request-1"));
         assertEquals(1, attempts.get());
-        assertEquals(1, responses.stream().filter(ExportService.Job::created).count());
+        assertEquals(
+                1,
+                responses.stream()
+                        .filter(r -> r.action() == ExportService.Action.GENERATED)
+                        .count());
         assertEquals(
                 1, responses.stream().map(ExportService.Job::receipt).distinct().count());
         assertEquals(
@@ -124,8 +128,8 @@ class ExportServiceTest extends OrderTestSupport {
         });
         seed(sample("A002", 2));
 
-        assertTrue(exports.request("closing").created());
-        assertFalse(exports.request("closing").created());
+        assertEquals(ExportService.Action.RETRIED, exports.request("closing").action());
+        assertEquals(ExportService.Action.REPLAYED, exports.request("closing").action());
         assertEquals(original, Files.readString(dir.resolve("snapshot.csv")));
         assertEquals(1, attempts.get());
     }
@@ -223,6 +227,7 @@ class ExportServiceTest extends OrderTestSupport {
                 })
                 .request("same");
         assertEquals(ExportJournal.State.SENT, retry.state());
+        assertEquals(ExportService.Action.RETRIED, retry.action());
     }
 
     @ParameterizedTest

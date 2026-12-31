@@ -2,6 +2,7 @@ package eai.controller;
 
 import eai.dto.OrderResult;
 import eai.model.Order;
+import eai.service.export.ExportService;
 
 final class ResponseMessages {
     private ResponseMessages() {}
@@ -11,7 +12,7 @@ final class ResponseMessages {
             case "ACCEPTED", "ACCEPTED_WITH_WARNINGS" -> accepted(result, code);
             case "PENDING" -> "배송 DB에 반영할 차례를 기다리고 있습니다. 잠시 후 다시 조회하세요.";
             case "BLOCKED" -> "배송을 보류했습니다. 접수번호로 주문 정보와 기존 배송 기록을 확인하세요.";
-            case "SENT" -> export ? sent(code) : "배송 DB에 주문을 반영했습니다.";
+            case "SENT" -> "배송 DB에 주문을 반영했습니다.";
             case "INCOMPLETE" -> incomplete(code, result);
             case "CONFLICT" -> "이 요청 키에 다른 주문이 기록돼 있습니다. 기존 주문과 원본 XML을 확인하세요.";
             case "ORDER_HISTORY_MISSING" -> "확정한 주문이 DB에 없습니다. 주문 DB와 번호 배정 기록을 대조하세요.";
@@ -51,8 +52,12 @@ final class ResponseMessages {
         return summary;
     }
 
-    private static String sent(int code) {
-        return code == 201 ? "회계 CSV 파일을 새로 보냈습니다." : "이미 전송한 회계 파일입니다. 다시 보내지 않았습니다.";
+    static String sent(ExportService.Action action) {
+        return switch (action) {
+            case GENERATED -> "주문 목록을 조회해 새 CSV를 보냈습니다.";
+            case RETRIED -> "처음 만든 CSV를 보냈습니다. 그 뒤에 접수한 주문은 포함되지 않습니다.";
+            case REPLAYED -> "이미 전송한 회계 파일입니다. 다시 보내지 않았습니다.";
+        };
     }
 
     private static String incomplete(int code, OrderResult result) {

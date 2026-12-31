@@ -83,21 +83,11 @@ public final class ExportJournal {
         replace(state, (receipt + "\n" + next.name()).getBytes(StandardCharsets.UTF_8));
     }
 
-    private boolean needsSnapshot() {
+    boolean needsSnapshot() {
         return Files.notExists(snapshot) && Files.notExists(checksum);
     }
 
-    @FunctionalInterface
-    interface Report {
-        byte[] create() throws SQLException;
-    }
-
-    byte[] snapshot(State current, Report report) throws IOException, SQLException {
-        if (current == State.PREPARING && needsSnapshot()) {
-            byte[] data = report.create();
-            writeSnapshot(data);
-            return data;
-        }
+    byte[] readSnapshot() throws IOException {
         byte[] data = Files.readAllBytes(snapshot);
         if (!MessageDigest.isEqual(digest(receipt, data), Files.readAllBytes(checksum))) {
             throw new IOException("export snapshot mismatch");

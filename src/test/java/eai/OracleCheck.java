@@ -63,8 +63,8 @@ class OracleCheck {
                         new String(bytes, StandardCharsets.UTF_8));
                 return Upload.Outcome.SENT;
             });
-            assertTrue(exports.request("one").created());
-            assertFalse(exports.request("one").created());
+            assertEquals(ExportService.Action.GENERATED, exports.request("one").action());
+            assertEquals(ExportService.Action.REPLAYED, exports.request("one").action());
         }
     }
 
@@ -188,7 +188,8 @@ class OracleCheck {
                 assertTrue(csv.contains(id + ",A069,SKU42,1200"));
                 return Upload.Outcome.SENT;
             });
-            assertTrue(exports.request("report").created());
+            assertEquals(
+                    ExportService.Action.GENERATED, exports.request("report").action());
         }
     }
 

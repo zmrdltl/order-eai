@@ -62,9 +62,10 @@ public final class OrderController implements AutoCloseable {
         return server.getAddress().getPort();
     }
 
-    private record Reply(int code, String status, String receipt, OrderResult orderResult, String detail) {
+    private record Reply(
+            int code, String status, String receipt, OrderResult orderResult, String detail, String reportAction) {
         Reply(int code, String status, String receipt, OrderResult result) {
-            this(code, status, receipt, result, null);
+            this(code, status, receipt, result, null, null);
         }
 
         Reply(int code, String status, String receipt) {
@@ -89,8 +90,8 @@ public final class OrderController implements AutoCloseable {
                     ? reply.detail
                     : ResponseMessages.describe(reply.status, reply.code, reply.orderResult, export);
             audit.accept("api " + trace + " " + reply.code + " " + reply.status + " " + reply.receipt + " " + message);
-            byte[] json = (JSON.toJson(new ApiResponse(reply.status, message, reply.receipt, reply.orderResult)) + "\n")
-                    .getBytes(StandardCharsets.UTF_8);
+            var response = new ApiResponse(reply.status, message, reply.receipt, reply.orderResult, reply.reportAction);
+            byte[] json = (JSON.toJson(response) + "\n").getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
             exchange.getResponseHeaders().set("Cache-Control", "no-store");
             exchange.getResponseHeaders().set("X-Trace-Id", trace);
@@ -172,7 +173,7 @@ public final class OrderController implements AutoCloseable {
         try {
             parsed = xml.parse(payload, encoding);
         } catch (InvalidOrderXml invalid) {
-            return new Reply(400, "INVALID", "", null, invalid.getMessage());
+            return new Reply(400, "INVALID", "", null, invalid.getMessage(), null);
         } catch (IllegalArgumentException invalid) {
             return new Reply(400, "INVALID");
         }
@@ -257,14 +258,21 @@ public final class OrderController implements AutoCloseable {
                     + failure.getCause().getClass().getSimpleName());
             return new Reply(503, "JOURNAL_UNAVAILABLE", receipt);
         }
-        int code = switch (job.state()) {
-            case SENT -> job.created() ? 201 : 200;
-            case SENDING -> 202;
-            case UNCERTAIN -> 409;
-            case READY -> 503;
+        String status = job.state().name();
+        return switch (job.state()) {
+            case SENT ->
+                new Reply(
+                        job.action() == ExportService.Action.REPLAYED ? 200 : 201,
+                        status,
+                        job.receipt(),
+                        null,
+                        ResponseMessages.sent(job.action()),
+                        job.action().name());
+            case SENDING -> new Reply(202, status, job.receipt());
+            case UNCERTAIN -> new Reply(409, status, job.receipt());
+            case READY -> new Reply(503, status, job.receipt());
             case PREPARING -> throw new IllegalStateException();
         };
-        return new Reply(code, job.state().name(), job.receipt());
     }
 
     private Reply wrongMethod(HttpExchange x, String allowed) {
