@@ -96,3 +96,44 @@ tasks.register('startTest', Exec) {
 }
 
 check.dependsOn startTest
+
+// 전역 Python 환경을 바꾸지 않고 FTP 시험에서만 이 경로를 사용한다.
+def ftpLib = layout.buildDirectory.dir('ftp-lib').get().asFile
+tasks.register('prepareFtp', Exec) {
+    def library = 'pyftpdlib==2.2.0'
+    inputs.property 'library', library
+    outputs.dir ftpLib
+    commandLine 'python3', '-m', 'pip', 'install', '--disable-pip-version-check',
+            '--target', ftpLib, '--upgrade', library
+}
+
+def testRuntime = sourceSets.test.runtimeClasspath
+def integrations = [
+    ftpTest: ['scripts/ftp_smoke.py'],
+    oracleTest: ['scripts/oracle_check.py'],
+    oracleBaseline: ['scripts/oracle_check.py', '--baseline']
+]
+integrations.each { taskName, script ->
+    tasks.register(taskName, Exec) {
+        group = 'verification'
+        dependsOn 'installDist', 'prepareFtp'
+        environment 'PYTHONPATH', ftpLib
+        environment 'JAVA_HOME', System.getProperty('java.home')
+        commandLine 'python3', '-B', '-S', *script
+        if (taskName != 'ftpTest') {
+            dependsOn 'testClasses'
+            doFirst { environment 'CLASSPATH', testRuntime.asPath }
+        }
+    }
+}
+
+// 부하 측정과 Oracle 두 환경이 서로 간섭하지 않게 순서대로 실행한다.
+ftpTest.mustRunAfter loadTest
+oracleTest.mustRunAfter ftpTest
+oracleBaseline.mustRunAfter oracleTest
+
+tasks.register('verifyAll') {
+    group = 'verification'
+    description = '빌드, 정적 분석, 기본·부하 검사와 로컬 Oracle·FTP 통합 시험을 실행한다.'
+    dependsOn 'build', 'loadTest', integrations.keySet()
+}

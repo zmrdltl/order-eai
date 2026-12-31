@@ -1,0 +1,219 @@
+"""로컬 FTP에서 새 파일 전송, 응답 유실, 재시작과 중복 실행을 확인한다."""
+import contextlib
+import http.client
+import json
+import logging
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.servers import FTPServer
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = (ROOT / 'scripts/orders.xml').read_bytes()
+HOST = '127.0.0.1'
+
+
+@contextlib.contextmanager
+def start(work, options, *, check_lock=False):
+    command = [ROOT / 'build/install/order-eai/bin/order-eai']
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORDER_EAI_')}
+    jdk = ROOT / 'local/tools/jdk/Contents/Home'
+    if (jdk / 'bin/java').is_file():
+        env['JAVA_HOME'] = str(jdk)
+    process = subprocess.Popen(command, cwd=work, env=env | options,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = queue.Queue()
+    logs = []
+
+    def collect():
+        for line in process.stdout:
+            logs.append(line)
+            if line.startswith('Listening on '):
+                lines.put(int(line.rsplit(':', 1)[1]))
+        lines.put(None)
+
+    reader = threading.Thread(target=collect, daemon=True)
+    reader.start()
+    try:
+        port = lines.get(timeout=15)
+        assert port, "application did not start"
+        if check_lock:
+            second = subprocess.run(command, cwd=work, env=env | options, capture_output=True, timeout=15, text=True)
+            resource = '주문번호 기록을' if options.get('ORDER_EAI_DB') == 'local-oracle' else '내장 DB를'
+            assert second.returncode == 1 and f'다른 앱이 {resource} 사용 중입니다.' in second.stderr, 'second writer'
+            logs.extend([second.stdout, second.stderr])
+        yield port
+        if check_lock:
+            if options.get('ORDER_EAI_DB') != 'local-oracle':
+                assert (work / 'run/shipping.mv.db').is_file(), '기존 배송 DB 경로 확인'
+            areas = {parts[1] for line in logs if len(parts := line.split()) >= 2}
+            assert {'api', 'order', 'shipment', 'export'} <= areas, '처리 단계별 로그 확인'
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
+        reader.join(3)
+        assert not any(value in ''.join(logs) for value in ['buyer1', '테스트', '가상 배송지', '만년필',
+                       options['ORDER_EAI_FTP_PASSWORD'], '가상담당자', 'report-1', 'report-2', '<HEADER>', '<ITEM>']), 'sensitive log content'
+
+
+def call(port, method, path, body=None, headers=None):
+    connection = http.client.HTTPConnection(HOST, port, timeout=10)
+    try:
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def await_state(port, order_id, state):
+    end = time.monotonic() + 12
+    while time.monotonic() < end:
+        code, result = call(port, 'GET', '/orders/' + order_id)
+        if code == 200 and result['status'] == state:
+            return result['receipt']
+        time.sleep(.05)
+    raise AssertionError("state timeout")
+
+
+def run(work, database=None):
+    drop = work / 'remote'
+    drop.mkdir()
+    (drop / 'untouched.csv').write_bytes(b'original')
+    commands = []
+    refuse_listing = threading.Event()
+    refuse_store = threading.Event()
+    drop_reply = threading.Event()
+    lost_reply = threading.Event()
+    password = secrets.token_urlsafe(24)
+    accounts = DummyAuthorizer()
+    accounts.add_user('demo', password, str(drop), perm='wl')
+
+    class Handler(FTPHandler):
+        authorizer = accounts
+
+        def respond(self, resp, *args, **kwargs):
+            # The data connection's file has been closed before this final reply.
+            if resp.startswith('226 ') and commands[-1] == 'STOR' and drop_reply.is_set():
+                drop_reply.clear()
+                lost_reply.set()
+                self.close_when_done()
+                return
+            return super().respond(resp, *args, **kwargs)
+
+        def process_command(self, cmd, *args, **kwargs):
+            if cmd == 'STOR':
+                destination = Path(args[0])
+                assert not destination.exists()
+                assert re.fullmatch(r'가상담당자_[a-f0-9]{64}_[0-9a-f-]{36}\.csv', destination.name)
+            commands.append(cmd)
+            if cmd == 'STOR' and refuse_store.is_set():
+                self.respond('550 Upload denied')
+                return
+            if cmd == 'NLST' and refuse_listing.is_set():
+                self.respond('550 Listing unavailable')
+                return
+            return super().process_command(cmd, *args, **kwargs)
+
+    server = FTPServer((HOST, 0), Handler)
+    stopped = threading.Event()
+    failures = []
+
+    def serve():
+        try:
+            while not stopped.is_set():
+                server.serve_forever(timeout=.05, blocking=False, handle_exit=False)
+        except Exception as problem:
+            failures.append(type(problem).__name__)
+        finally:
+            server.close_all()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    options = dict(ORDER_EAI_APPLICANT_NAME='가상담당자', ORDER_EAI_UPLOAD='local-ftp', ORDER_EAI_FTP_PORT=str(server.socket.getsockname()[1]),
+                   ORDER_EAI_FTP_USER='demo', ORDER_EAI_FTP_PASSWORD=password, ORDER_EAI_PERIOD='1')
+    if database is not None:
+        options.update(database)
+    try:
+        with start(work, options, check_lock=True) as port:
+            with socket.create_connection((HOST, port), timeout=5) as client:
+                client.sendall(b'POST /orders HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/xml\r\n'
+                               b'Idempotency-Key: cart-01\r\nConnection: close\r\nContent-Length: ' + str(len(DATA)).encode() + b'\r\n\r\n' + DATA)
+                client.shutdown(socket.SHUT_WR)
+                # 첫 응답을 읽지 않고 별도 요청으로 저장 결과를 확인한다.
+                receipts = {n: await_state(port, n, 'SENT') for n in ('A000', 'A001')}
+            # 전송 전 목록 조회가 막히면 업로드를 보류한다. 같은 키로 다시 요청하면 한 번만 보낸다.
+            refuse_listing.set()
+            code, waiting = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
+            assert (code, waiting['status']) == (503, 'READY')
+            assert commands.count('NLST') == 1 and 'STOR' not in commands
+            refuse_listing.clear()
+            refuse_store.set()
+            code, refused = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
+            assert (code, refused['status']) == (503, 'READY')
+            assert refused['receipt'] == waiting['receipt'] and commands.count('STOR') == 1
+            assert list(drop.iterdir()) == [drop / 'untouched.csv']
+            refuse_store.clear()
+            status, job = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
+            assert waiting['receipt'] == job['receipt']
+            assert (status, job['status']) == (201, 'SENT'), (status, job['status'])
+            drop_reply.set()
+            code, uncertain = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-2'})
+            assert lost_reply.is_set() and (code, uncertain['status']) == (409, 'UNCERTAIN')
+            assert uncertain['receipt'] != job['receipt']
+            assert commands.count('STOR') == 3
+        with start(work, options) as port:
+            status, order = call(port, 'POST', '/orders', DATA, {'Content-Type': 'application/xml', 'Idempotency-Key': 'cart-01'})
+            assert (status, order['status']) == (200, 'ACCEPTED')
+            rows = order['batch']['rows']
+            assert len(rows) == 2 and all(row['status'] == 'REPLAY' for row in rows)
+            assert {row['orderId']: row['receipt'] for row in rows} == receipts
+            assert all(await_state(port, n, 'SENT') == receipt for n, receipt in receipts.items())
+            assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'}) == (200, job)
+            assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-2'}) == (409, uncertain)
+        files = list(drop.iterdir())
+        assert len(files) == 3 and (drop / 'untouched.csv').read_bytes() == b'original'
+        uploads = {p.read_bytes() for p in files if p.name != 'untouched.csv'}
+        expected = {('report_id,order_id,item_id,price\r\n' + report['receipt']
+                     + ',A000,paper,2500\r\n' + report['receipt'] + ',A001,pen,16000\r\n').encode()
+                    for report in (job, uncertain)}
+        assert uploads == expected
+        assert all('가상담당자_' in p.name for p in files if p.name != 'untouched.csv')
+        assert commands.count('NLST') == 5
+        # 새 작업 경로에서 기존 보고서와 같은 접수번호가 보이면 업로드를 보류한다.
+        other = work / 'restart'
+        other.mkdir()
+        with start(other, options) as port:
+            code, duplicate = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
+            assert code == 409 and duplicate['status'] == 'UNCERTAIN'
+            assert duplicate['receipt'] == job['receipt']
+        assert commands.count('NLST') == 6
+        assert commands.count('STOR') == 3 and not set(commands).intersection({'STOU', 'APPE', 'DELE', 'RETR', 'RNFR', 'RNTO'})
+    finally:
+        stopped.set()
+        thread.join(3)
+        assert not thread.is_alive() and not failures, 'FTP fixture did not stop cleanly'
+    print('PASS: 주문 재전송, 배송 상태, 중복 실행 차단, FTP 거절과 응답 유실, CSV 내용과 파일명, 처리 로그')
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('Run with assertions enabled')
+    logging.disable(logging.CRITICAL)
+    with tempfile.TemporaryDirectory() as directory:
+        run(Path(directory))
