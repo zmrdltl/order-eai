@@ -29,7 +29,9 @@ macOS 또는 Linux에서 [JDK 17](docs/settings.md#처음-설정할-때)과 Pyth
 | --- | --- |
 | `POST /orders` | XML을 보내고 `batch.rows[]`에서 상품별 주문번호(`orderId`)를 확인한다. |
 | `GET /orders/{orderId}` | `PENDING`이면 잠시 후 다시 조회한다. `SENT`는 배송 DB 반영 완료, `BLOCKED`는 처리 보류를 뜻한다. |
-| `POST /exports` | 본문 없이 요청한다. `201 SENT`는 새 파일을 보냈다는 뜻이다. `200 SENT`이면 다시 보내지 않고 기존 결과를 반환한다. |
+| `POST /exports` | 본문 없이 요청한다. `201 SENT`이면 파일을 보냈고 `200 SENT`이면 기존 결과를 반환했다. 새로 조회한 목록인지 [`reportAction`](docs/settings.md#회계-파일-전송)으로 확인한다. |
+
+응답의 `message`에 처리 결과와 필요한 조치가 나온다.
 
 주문 응답의 `batch.totalItems`는 전체 상품 수, `batch.savedItems`는 DB에서 저장을 확인한 주문 수다. 이전에 저장한 주문도 포함한다. 경고가 있으면 `batch.issues`에서 원본의 상품 또는 고객 순번을 확인한다.
 
@@ -80,7 +82,7 @@ curl -i -X POST -H 'Idempotency-Key: closing-01' "$BASE_URL/exports"
 | `ITEM` | `USER_ID`, `ITEM_ID`, `ITEM_NAME`, `PRICE` | 입력 순서대로 처리한다. 같은 고객과 상품이 반복돼도 한 줄씩 저장한다. |
 
 - 본문은 최대 1 MiB다. `application/xml`과 `text/xml`을 받는다. 기본 인코딩은 UTF-8이다. EUC-KR 파일은 `Content-Type: application/xml; charset=EUC-KR`로 보낸다.
-- 각 필드는 최대 100자다. 빈 값과 제어 문자는 허용하지 않는다. 가격은 `0`, `0012.50`처럼 원문 그대로 저장한다. 상품번호와 가격에 스프레드시트 수식으로 해석될 수 있는 값은 받지 않는다.
+- 각 필드는 최대 100자다. 빈 값과 제어 문자는 허용하지 않는다. 상품번호와 가격은 원문 그대로 저장한다.
 - 필드가 빠지거나 중복된 행, 잘못된 XML, 인코딩 불일치는 저장 전에 거절한다. DTD와 외부 엔티티는 허용하지 않는다.
 
 `ITEM`에 적힌 `USER_ID`가 어떤 `HEADER`에도 없으면 주문에 고객 ID와 상품 정보를 그대로 저장한다. 이름과 주소는 `NULL`로 두고 배송 상태를 `BLOCKED`로 설정한다. 해당 상품도 회계 목록에 들어간다.
@@ -104,12 +106,12 @@ XML에 주문번호가 없어 `A000`부터 `Z999`까지 빈 번호를 배정한�
 
 ## 주문과 배송
 
-| 테이블 | 기본키 | 나머지 컬럼 |
-| --- | --- | --- |
-| [ORDER_TB](src/main/resources/orders.sql) | `ORDER_ID`, `APPLICANT_KEY` | `USER_ID`, `ITEM_ID`, `NAME`, `ADDRESS`, `ITEM_NAME`, `PRICE`, `STATUS` |
-| [SHIPMENT_TB](src/main/resources/shipments.sql) | `SHIPMENT_ID`, `APPLICANT_KEY` | `ORDER_ID`, `ITEM_ID`, `ADDRESS` |
+| 테이블 | 기본키 | 주문·배송 정보 | DB가 기록하는 생성 시각 |
+| --- | --- | --- | --- |
+| [ORDER_TB](src/main/resources/orders.sql) | `ORDER_ID`, `APPLICANT_KEY` | `USER_ID`, `ITEM_ID`, `NAME`, `ADDRESS`, `ITEM_NAME`, `PRICE`, `STATUS` | `CREATE_TIME` |
+| [SHIPMENT_TB](src/main/resources/shipments.sql) | `SHIPMENT_ID`, `APPLICANT_KEY` | `ORDER_ID`, `ITEM_ID`, `ADDRESS` | `CREATE_DATE` |
 
-모든 컬럼은 `VARCHAR2(100)`이며 기본키 외에는 NULL을 허용한다. 두 테이블이 같은 Oracle에 있어도 연결 풀과 트랜잭션은 분리한다.
+생성 시각은 `TIMESTAMP(6) DEFAULT SYSDATE`이고 나머지 컬럼은 `VARCHAR2(100)`이다. [당일 주문과 배송](docs/settings.md#oracle에서-당일-주문과-배송-확인하기)은 각 DB에 저장된 시각을 기준으로 조회한다. 두 테이블이 같은 Oracle에 있어도 연결 풀과 트랜잭션은 분리한다.
 
 1. 앱은 `PENDING` 주문을 100건씩 읽는다. 한 차례 처리를 마치면 기본 2초 뒤에 새로 조회한다.
 2. 배송 직전에 대기 주문 한 건을 잠그고 최신 주소와 상품번호를 읽는다. 이미 잠긴 주문은 다음 순회에서 확인한다.
@@ -121,6 +123,8 @@ XML에 주문번호가 없어 `A000`부터 `Z999`까지 빈 번호를 배정한�
 ## 회계 파일
 
 `POST /exports`는 같은 `APPLICANT_KEY`에 속한 모든 주문을 주문번호순으로 조회한다. UTF-8 CSV에 회계 접수번호, 주문번호, 상품번호, 가격을 담는다. 같은 요청을 재시도할 때는 처음 만든 파일을 쓴다.
+
+Excel에서 수식으로 읽힐 수 있는 상품번호와 가격은 CSV에서만 큰따옴표 안에 탭을 앞세운다. 다른 프로그램에서 CSV를 읽으면 이 탭도 값에 포함된다. 부호가 붙은 일반 숫자와 앞자리 0은 파일에 그대로 쓴다.
 
 FTP 목록에 같은 접수번호가 없으면 한글 이름·접수번호·UUID로 새 파일명을 만들어 올린 뒤 목록에서 확인한다. 같은 번호가 이미 있거나 [전송 결과가 불분명하면](docs/settings.md#회계-파일-전송) 자동으로 다시 보내지 않는다.
 
