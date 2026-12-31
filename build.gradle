@@ -1,5 +1,5 @@
 plugins {
-    id 'java'
+    id 'application'
     id 'com.diffplug.spotless' version '8.12.0'
     id 'com.github.spotbugs' version '6.5.15'
 }
@@ -13,6 +13,24 @@ repositories {
 
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(17)
+}
+
+application {
+    mainClass = 'eai.Main'
+    applicationDefaultJvmArgs = ['-Xmx384m', '-Dsun.net.httpserver.maxReqTime=15', '-Dsun.net.httpserver.maxRspTime=30']
+}
+
+// 개인 설정은 start에서만 읽는다. run이 설정을 건너뛰고 내장 DB를 열지 않도록 한다.
+tasks.named('run') {
+    workingDir = file('local')
+    environment = System.getenv().findAll { key, value -> !key.startsWith('ORDER_EAI_') }
+    def config = file('.env.local')
+    doFirst {
+        if (config.exists() || new File(workingDir, 'access-response.json').exists()) {
+            throw new GradleException('개인 설정이 있습니다. 프로젝트 루트에서 ./start를 실행하세요.')
+        }
+        workingDir.mkdirs()
+    }
 }
 
 dependencies {
@@ -58,5 +76,13 @@ tasks.withType(Test).configureEach {
 }
 
 test {
+    dependsOn 'installDist'
     include '**/*Test.class'
 }
+
+tasks.register('startTest', Exec) {
+    group = 'verification'
+    commandLine 'python3', '-B', '-S', 'scripts/test_start.py'
+}
+
+check.dependsOn startTest

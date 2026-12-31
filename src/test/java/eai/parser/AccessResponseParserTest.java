@@ -9,13 +9,18 @@ import java.io.InputStream;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class AccessResponseParserTest {
     private static final String INPUT = "synthetic-unlock";
@@ -65,6 +70,55 @@ class AccessResponseParserTest {
                         "SAMPLE_DATA",
                         Base64.getEncoder().encodeToString(xml.getBytes(Charset.forName("EUC-KR")))))
                 .getBytes(UTF_8);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"synthetic-unlock, 2121, 0, 주문 XML을 확인했습니다", "invalid, 2121, 1, 복호화", "synthetic-unlock, 2122, 1, 접속 대상"
+    })
+    void launcherChecksTheIssuedResponseInJava(
+            String phone, int ftpPort, int expected, String message, @TempDir Path root) throws Exception {
+        var local = Files.createDirectory(root.resolve("local"));
+        Files.write(
+                local.resolve("access-response.json"),
+                response("1522", Files.readString(Path.of("scripts/orders.xml"))));
+        var config = Files.createFile(
+                root.resolve(".env.local"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Files.write(
+                config,
+                java.util.List.of(
+                        "ORDER_EAI_MODE=issued",
+                        "ORDER_EAI_ORDERS_TARGET=127.0.0.1:1521:local",
+                        "ORDER_EAI_SHIPPING_TARGET=127.0.0.1:1522:local",
+                        "ORDER_EAI_FTP_TARGET=127.0.0.1:" + ftpPort,
+                        "ORDER_EAI_APPLICANT_PHONE=" + phone));
+        Files.copy(Path.of("start"), root.resolve("start"));
+        // Gradle이 방금 만든 배포본을 사용한다. 테스트 안에서 Gradle을 다시 실행하지 않는다.
+        Files.createSymbolicLink(root.resolve("build"), Path.of("build").toAbsolutePath());
+        var wrapper = Files.writeString(root.resolve("gradlew"), """
+                #!/bin/sh
+                test "$*" = "-q installDist" && test -x build/install/order-eai/bin/order-eai
+                """);
+        Files.setPosixFilePermissions(wrapper, PosixFilePermissions.fromString("rwx------"));
+        var command = new ProcessBuilder("python3", "-B", "-S", "start", "check")
+                .directory(root.toFile())
+                .redirectErrorStream(true);
+        command.environment().keySet().removeIf(key -> key.startsWith("ORDER_EAI_"));
+        command.environment().put("JAVA_HOME", System.getProperty("java.home"));
+        var process = command.start();
+        try {
+            assertTrue(process.waitFor(20, TimeUnit.SECONDS));
+            String output = new String(process.getInputStream().readAllBytes(), UTF_8);
+            assertEquals(expected, process.exitValue());
+            assertTrue(output.contains(message));
+            for (String hidden : new String[] {phone, HOST, "synthetic-key", "dummy", "buyer1", "<HEADER>"}) {
+                assertFalse(output.contains(hidden));
+            }
+            assertFalse(Files.exists(local.resolve("run")));
+            assertFalse(Files.exists(local.resolve("order-eai-issued.xml")));
+        } finally {
+            process.destroyForcibly();
+        }
     }
 
     @Test

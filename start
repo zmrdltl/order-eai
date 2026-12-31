@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""프로젝트 설정을 읽고 터미널에서 Java 애플리케이션을 실행한다."""
+import base64
+from contextlib import contextmanager, nullcontext
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+LOCAL = ROOT / "local"
+CONFIG = ROOT / ".env.local"
+RESPONSE = LOCAL / "access-response.json"
+APP = ROOT / "build/install/order-eai/bin/order-eai"
+KEYS = {"ORDER_EAI_" + k for k in (
+    "MODE", "PORT", "PERIOD", "ORDERS_TARGET", "SHIPPING_TARGET", "FTP_TARGET",
+    "APPLICANT_NAME", "APPLICANT_PHONE",
+)}
+
+
+def settings(check):
+    values = {}
+    if not CONFIG.exists():
+        if RESPONSE.exists() and not check:
+            sys.exit(".env.local이 없습니다. .env.example을 참고해 접속 대상을 확인하세요.")
+        return values
+    for n, line in enumerate(CONFIG.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or key not in KEYS or key in values:
+            sys.exit(f".env.local {n}행의 설정 이름이나 중복 여부를 확인하세요.")
+        values[key] = value.strip()
+    for key, low, high in (("ORDER_EAI_PORT", 0, 65535), ("ORDER_EAI_PERIOD", 1, 2147483647)):
+        value = values.get(key)
+        if value and (not re.fullmatch("[0-9]{1,10}", value) or not low <= int(value) <= high):
+            sys.exit(f".env.local의 {key} 범위는 {low}~{high}입니다.")
+    return values
+
+
+def issued_input():
+    try:
+        with RESPONSE.open("rb") as file:
+            response = file.read(256 * 1024 + 1)
+        if len(response) > 256 * 1024:
+            raise ValueError
+        payload = json.loads(response)["SAMPLE_DATA"]
+        if not isinstance(payload, str):
+            raise ValueError
+        # Java 디코더와 같이 끝의 패딩을 모두 생략한 입력도 허용한다.
+        if "=" not in payload:
+            payload += "=" * (-len(payload) % 4)
+        elif len(payload) % 4 or not payload.endswith("=") or payload.endswith("==="):
+            raise ValueError
+        data = base64.b64decode(payload, validate=True)
+        if not 0 < len(data) <= 16 * 1024:
+            raise ValueError
+        return response, data
+    except (KeyError, ValueError, TypeError, OSError):
+        sys.exit("local/access-response.json의 주문 XML을 확인하세요.")
+
+
+@contextmanager
+def postman_sample(data):
+    sample = LOCAL / "order-eai-issued.xml"
+    with sample.open("xb") as f:
+        original = os.fstat(f.fileno())
+        try:
+            f.write(data)
+            f.flush()
+            yield
+        finally:
+            try:
+                if os.path.samestat(sample.lstat(), original):
+                    sample.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def private_value(value, key, prompt):
+    if value:
+        return value
+    if not sys.stdin.isatty():
+        sys.exit(f".env.local의 {key} 값을 채우거나 터미널에서 실행하세요.")
+    return getpass.getpass(prompt).strip()
+
+
+def build():
+    # 빌드에는 개인 설정을 전달하지 않는다.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ORDER_EAI_")}
+    jdk = LOCAL / "tools/jdk/Contents/Home"
+    if (jdk / "bin/java").is_file():
+        env["JAVA_HOME"] = str(jdk)
+    subprocess.run([ROOT / "gradlew", "-q", "installDist"], cwd=ROOT, env=env, check=True)
+    return env
+
+
+def main():
+    os.umask(0o077)
+    args = sys.argv[1:]
+    if args not in ([], ["check"]):
+        sys.exit("실행은 ./start, 접속 정보 검사는 ./start check")
+    if LOCAL.is_symlink() or CONFIG.is_symlink() or RESPONSE.is_symlink():
+        sys.exit("local 폴더와 설정 파일은 프로젝트 안에 두세요.")
+    LOCAL.mkdir(exist_ok=True)
+    check = bool(args)
+    config = settings(check)
+    phone = config.pop("ORDER_EAI_APPLICANT_PHONE", "")
+    name = config.pop("ORDER_EAI_APPLICANT_NAME", "")
+    mode = config.pop("ORDER_EAI_MODE", None)
+    if mode is None and (check or not RESPONSE.exists()):
+        mode = "embedded"
+    if mode not in ("embedded", "issued"):
+        sys.exit("ORDER_EAI_MODE는 embedded 또는 issued로 지정하세요.")
+    if check or mode == "issued":
+        if not RESPONSE.is_file():
+            sys.exit("local/access-response.json에 발급 응답을 저장하세요.")
+        if phone and CONFIG.stat().st_mode & 0o077:
+            sys.exit("전화번호가 있는 .env.local은 소유자만 읽도록 chmod 600 .env.local을 실행하세요.")
+    if mode == "issued":
+        for key in ("ORDERS_TARGET", "SHIPPING_TARGET", "FTP_TARGET"):
+            if not config.get("ORDER_EAI_" + key):
+                sys.exit(f".env.local에 ORDER_EAI_{key} 값을 지정하세요.")
+
+    if check or mode == "issued":
+        response, data = issued_input()
+    env = build()
+    os.chdir(LOCAL)
+    if mode == "issued" or not check:
+        env.update({k: v for k, v in config.items() if v})
+    if not check and mode == "embedded":
+        print("내장 DB로 실행합니다. 회계 파일은 local/run/outbox에 저장합니다.", flush=True)
+        os.execve(APP, [str(APP)], env)
+    if not check:
+        print("외부 Oracle과 FTP를 사용합니다. 대기 주문은 자동 처리됩니다. 취소는 Ctrl+C", flush=True)
+        name = private_value(name, "ORDER_EAI_APPLICANT_NAME", "FTP 파일명에 쓸 한글 이름 ")
+        if not re.fullmatch("[가-힣]{1,40}", name):
+            sys.exit("한글 이름을 확인하세요.")
+        env["ORDER_EAI_APPLICANT_NAME"] = name
+
+    phone = private_value(phone, "ORDER_EAI_APPLICANT_PHONE", "발급 때와 같은 형식으로 전화번호를 입력하세요. ")
+    phone = phone.encode("utf-8")
+    if not 0 < len(phone) <= 128:
+        sys.exit("전화번호를 확인하세요.")
+    # 입력 중 파일이 바뀌어도 XML을 꺼낸 응답 그대로 전달한다. 첫 바이트는 전화번호 길이다.
+    command = [APP, "--check-settings" if check else "--connect"]
+    sample = nullcontext() if check else postman_sample(data)
+    with sample, subprocess.Popen(command, stdin=subprocess.PIPE, env=env) as app:
+        signal.signal(signal.SIGTERM, lambda *_: app.terminate())
+        signal.signal(signal.SIGINT, lambda *_: app.send_signal(signal.SIGINT))
+        app.communicate(bytes([len(phone)]) + phone + response)
+        sys.exit(app.returncode)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)
+    except FileExistsError:
+        sys.exit("이미 실행 중이거나 같은 이름의 XML이 있습니다. 기존 파일을 확인하세요.")
+    except (OSError, UnicodeError):
+        sys.exit("실행 파일과 설정 파일의 위치, 권한과 인코딩을 확인하세요.")
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
