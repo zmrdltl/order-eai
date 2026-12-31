@@ -31,7 +31,8 @@ class StartTest(unittest.TestCase):
         self.root = Path(work.name).resolve()
         self.local = self.root / "local"
         self.local.mkdir()
-        self.sample = self.local / "order-eai-issued.xml"
+        self.home = self.root / "home"
+        self.sample = self.home / "Postman/files/order-eai-issued.xml"
         self.response = self.local / "access-response.json"
         self.response.write_text(json.dumps({"SAMPLE_DATA": base64.b64encode(XML).decode()}))
         self.config = self.root / ".env.local"
@@ -49,6 +50,7 @@ class StartTest(unittest.TestCase):
             patch.object(sys, "argv", ["start", *args]),
             redirect_stdout(self.output),
             patch.dict(os.environ, {"ORDER_EAI_APPLICANT_PHONE": "inherited"}, clear=True),
+            patch.object(Path, "home", return_value=self.home),
             patch("subprocess.run") as self.build,
             patch("subprocess.Popen") as self.process,
             patch("os.execve", side_effect=SystemExit(0)) as self.embedded,
@@ -67,6 +69,28 @@ class StartTest(unittest.TestCase):
     def on_input(self, data):
         self.assertEqual(XML, self.sample.read_bytes())
         self.assertEqual(0o600, self.sample.stat().st_mode & 0o777)
+
+    def test_postman_reads_relative_body_only_while_running(self):
+        directory = self.sample.parent
+        directory.mkdir(parents=True)
+
+        def read_body(data):
+            os.chdir(directory)
+            self.assertEqual(XML, Path("order-eai-issued.xml").read_bytes())
+            self.assertFalse((self.local / self.sample.name).exists())
+            self.sample.unlink()
+            self.sample.write_bytes(b"replacement")
+
+        self.on_input = read_body
+        self.assertEqual(0, self.launch())
+        self.assertEqual(b"replacement", self.sample.read_bytes())
+
+    def test_postman_link_cannot_redirect_xml(self):
+        self.sample.parent.parent.mkdir(parents=True)
+        self.sample.parent.symlink_to(self.local)
+        self.assertIn("Postman", self.launch())
+        self.process.assert_not_called()
+        self.assertFalse(self.sample.exists())
 
     def test_settings_reach_only_the_app_and_phone_uses_stdin(self):
         self.assertEqual(0, self.launch())

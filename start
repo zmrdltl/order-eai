@@ -66,12 +66,17 @@ def issued_input():
 
 @contextmanager
 def postman_sample(data):
-    sample = LOCAL / "order-eai-issued.xml"
+    directory = Path.home() / "Postman" / "files"
+    if directory.parent.is_symlink() or directory.is_symlink():
+        sys.exit("~/Postman/files는 링크가 아닌 일반 폴더여야 합니다.")
+    directory.mkdir(parents=True, exist_ok=True)
+    sample = directory / "order-eai-issued.xml"
     with sample.open("xb") as f:
         original = os.fstat(f.fileno())
         try:
             f.write(data)
             f.flush()
+            print("Postman 주문 파일을 준비했습니다. 앱을 종료하면 ~/Postman/files/order-eai-issued.xml을 삭제합니다.", flush=True)
             yield
         finally:
             try:
@@ -162,7 +167,7 @@ if __name__ == "__main__":
     except (KeyboardInterrupt, EOFError):
         sys.exit(130)
     except FileExistsError:
-        sys.exit("이미 실행 중이거나 같은 이름의 XML이 있습니다. 기존 파일을 확인하세요.")
+        sys.exit("앱이 이미 실행 중인지 확인하세요. ~/Postman/files/order-eai-issued.xml이 있으면 덮어쓰지 않습니다.")
     except (OSError, UnicodeError):
         sys.exit("실행 파일과 설정 파일의 위치, 권한과 인코딩을 확인하세요.")
     except subprocess.CalledProcessError as error:

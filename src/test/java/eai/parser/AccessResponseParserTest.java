@@ -104,6 +104,7 @@ class AccessResponseParserTest {
                 .directory(root.toFile())
                 .redirectErrorStream(true);
         command.environment().keySet().removeIf(key -> key.startsWith("ORDER_EAI_"));
+        command.environment().put("HOME", root.toString());
         command.environment().put("JAVA_HOME", System.getProperty("java.home"));
         var process = command.start();
         try {
@@ -115,7 +116,7 @@ class AccessResponseParserTest {
                 assertFalse(output.contains(hidden));
             }
             assertFalse(Files.exists(local.resolve("run")));
-            assertFalse(Files.exists(local.resolve("order-eai-issued.xml")));
+            assertFalse(Files.exists(root.resolve("Postman/files/order-eai-issued.xml")));
         } finally {
             process.destroyForcibly();
         }
