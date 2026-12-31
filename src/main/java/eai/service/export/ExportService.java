@@ -36,7 +36,7 @@ public record ExportService(
                 byte[] data = entry.snapshot(current, () -> ReportCsv.create(orders, receipt, audit));
                 if (current == State.PREPARING) {
                     entry.writeState(State.READY);
-                    audit.accept("export " + receipt + " SNAPSHOT_READY");
+                    audit.accept("export " + receipt + " SNAPSHOT_READY 회계 CSV 파일을 만들었습니다.");
                 }
                 yield send(entry, receipt, data);
             }
@@ -45,7 +45,7 @@ public record ExportService(
 
     private Job send(ExportJournal entry, String receipt, byte[] data) throws IOException {
         entry.writeState(State.SENDING);
-        audit.accept("export " + receipt + " SENDING");
+        audit.accept("export " + receipt + " SENDING 회계 파일 전송을 시작합니다.");
         State next;
         try {
             next = switch (upload.send(receipt, data)) {

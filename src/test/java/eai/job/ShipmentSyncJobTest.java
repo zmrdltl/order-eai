@@ -130,7 +130,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
         assertTrue(trace.get(0).endsWith("RETRY"));
         assertEquals(1, scalar(shipments.db(), "SELECT COUNT(*) FROM SHIPMENT_TB"));
         new ShipmentSyncJob(orders, shipments::ensure, trace::add).run();
-        assertTrue(trace.contains(prefix + "SENT"));
+        assertTrue(trace.stream().anyMatch(s -> s.startsWith(prefix) && s.contains("반영") && s.endsWith(" SENT")));
         assertEquals(1, scalar(shipments.db(), "SELECT COUNT(*) FROM SHIPMENT_TB"));
         assertEquals(OrderRepository.Status.SENT, orders.find("A001").state());
         assertEquals(REPLAY, orders.accept(sample("A001", 1)).result());

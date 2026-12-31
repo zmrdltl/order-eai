@@ -90,6 +90,7 @@ def await_state(port, order_id, state):
     while time.monotonic() < end:
         code, result = call(port, 'GET', '/orders/' + order_id)
         if code == 200 and result['status'] == state:
+            assert ('배송 DB에 주문을 반영' if state == 'SENT' else '배송을 보류') in result['message']
             return result['receipt']
         time.sleep(.05)
     raise AssertionError("state timeout")
@@ -165,6 +166,7 @@ def run(work, database=None):
             refuse_listing.set()
             code, waiting = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
             assert (code, waiting['status']) == (503, 'READY')
+            assert "같은 키" in waiting["message"]
             assert commands.count('NLST') == 1 and 'STOR' not in commands
             refuse_listing.clear()
             refuse_store.set()
@@ -179,13 +181,17 @@ def run(work, database=None):
             drop_reply.set()
             code, uncertain = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-2'})
             assert lost_reply.is_set() and (code, uncertain['status']) == (409, 'UNCERTAIN')
+            assert '재전송하지 말고' in uncertain['message']
+            assert '새로 보냈습니다' in job['message']
             assert uncertain['receipt'] != job['receipt']
             assert commands.count('STOR') == 3
         with start(work, options) as port:
             status, order = call(port, 'POST', '/orders', DATA, {'Content-Type': 'application/xml', 'Idempotency-Key': 'cart-01'})
             assert (status, order['status']) == (200, 'ACCEPTED_WITH_WARNINGS')
             assert order['batch']['savedItems'] == order['batch']['totalItems'] == 4
-            assert order['batch']['issues'] == [{'code': 'MISSING_HEADER', 'index': 4}]
+            issue, = order['batch']['issues']
+            assert (issue['code'], issue['index']) == ('MISSING_HEADER', 4)
+            assert '고객 ID' in issue['message'] and '배송 보류' in order['message']
             rows = order['batch']['rows']
             assert len(rows) == 4 and all(row['status'] == 'REPLAY' for row in rows)
             assert [(row['itemIndex'], row['orderId']) for row in rows] == list(enumerate(STATES, 1))
@@ -194,7 +200,9 @@ def run(work, database=None):
                                   {'Content-Type': 'application/xml', 'Idempotency-Key': 'cart-01'})
             assert (code, conflict['status']) == (409, 'CONFLICT')
             assert all(await_state(port, n, STATES[n]) == receipt for n, receipt in receipts.items())
-            assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'}) == (200, job)
+            code, replay = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
+            assert (code, replay['status'], replay['receipt']) == (200, 'SENT', job['receipt'])
+            assert '다시 보내지 않았습니다' in replay['message']
             assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-2'}) == (409, uncertain)
         files = list(drop.iterdir())
         assert len(files) == 3 and (drop / 'untouched.csv').read_bytes() == b'original'

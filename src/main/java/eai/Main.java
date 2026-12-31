@@ -215,7 +215,7 @@ public final class Main {
                 stop.countDown();
                 try {
                     if (!done.await(OrderController.DRAIN_SECONDS + 10, TimeUnit.SECONDS)) {
-                        audit.accept("shutdown TIMEOUT");
+                        audit.accept("shutdown TIMEOUT 종료 대기 시간이 지났습니다.");
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -227,7 +227,7 @@ public final class Main {
         } finally {
             timer.shutdownNow();
             if (!timer.awaitTermination(3, TimeUnit.SECONDS)) {
-                audit.accept("shipment STOP_TIMEOUT");
+                audit.accept("shipment STOP_TIMEOUT 배송 작업이 종료되지 않았습니다. 다음 실행 전에 처리 결과를 확인하세요.");
             }
         }
     }

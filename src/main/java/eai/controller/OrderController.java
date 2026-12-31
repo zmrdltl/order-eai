@@ -79,8 +79,10 @@ public final class OrderController implements AutoCloseable {
             }
             String trace = UUID.randomUUID().toString();
             Reply reply = dispatch(exchange, trace);
-            audit.accept("api " + trace + " " + reply.code + " " + reply.status + " " + reply.receipt);
-            byte[] json = (JSON.toJson(new ApiResponse(reply.status, reply.receipt, reply.orderResult)) + "\n")
+            boolean export = "/exports".equals(exchange.getRequestURI().getRawPath());
+            String message = ResponseMessages.describe(reply.status, reply.code, reply.orderResult, export);
+            audit.accept("api " + trace + " " + reply.code + " " + reply.status + " " + reply.receipt + " " + message);
+            byte[] json = (JSON.toJson(new ApiResponse(reply.status, message, reply.receipt, reply.orderResult)) + "\n")
                     .getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
             exchange.getResponseHeaders().set("Cache-Control", "no-store");
@@ -89,7 +91,7 @@ public final class OrderController implements AutoCloseable {
                 exchange.sendResponseHeaders(reply.code, json.length);
                 exchange.getResponseBody().write(json);
             } catch (IOException lost) {
-                audit.accept("api " + trace + " RESPONSE_LOST");
+                audit.accept("api " + trace + " RESPONSE_LOST 응답을 전달하지 못했습니다. 같은 요청 키로 결과를 확인하세요.");
             }
         } finally {
             active.decrementAndGet();
@@ -129,14 +131,14 @@ public final class OrderController implements AutoCloseable {
         return switch (path) {
             case "/orders" -> method.equals("POST") ? acceptOrder(x, trace) : wrongMethod(x, "POST");
             case "/exports" -> method.equals("POST") ? requestExport(x) : wrongMethod(x, "POST");
-            default -> new Reply(404, "UNKNOWN");
+            default -> new Reply(404, "ROUTE_NOT_FOUND");
         };
     }
 
     private Reply orderStatus(String id) throws SQLException {
         var result = orderService.findStatus(id);
         if (result == null) {
-            return new Reply(404, "UNKNOWN");
+            return new Reply(404, "ORDER_NOT_FOUND");
         }
         return new Reply(200, result.status(), result.receipt());
     }
@@ -269,7 +271,7 @@ public final class OrderController implements AutoCloseable {
         pool.shutdownNow();
         try {
             if (!pool.awaitTermination(2, TimeUnit.SECONDS)) {
-                audit.accept("api STOP_TIMEOUT");
+                audit.accept("api STOP_TIMEOUT 종료 대기 시간이 지났습니다. 처리 중이던 요청의 결과를 확인하세요.");
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();

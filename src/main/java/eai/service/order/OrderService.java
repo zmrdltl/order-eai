@@ -155,7 +155,8 @@ public final class OrderService implements AutoCloseable {
                 stored = orders.lookupAll(ids);
             } catch (OrderRepository.ReplayLookupFailed lookup) {
                 failure = Order.Outcome.ORDER_REPLAY_LOOKUP.name();
-                audit.accept("order " + trace + " " + failure + " " + Database.errorCode(lookup));
+                audit.accept(
+                        "order " + trace + " " + failure + " " + Database.errorCode(lookup) + " 기존 주문을 조회하지 못했습니다.");
                 numbers.release(slots);
                 return;
             }
@@ -225,7 +226,8 @@ public final class OrderService implements AutoCloseable {
                     }
                     var reason = rejected.tooLong() ? Order.Outcome.FIELD_TOO_LONG : Order.Outcome.ORDER_ACCEPT_ERROR;
                     failure = reason.name();
-                    audit.accept("order " + trace + " ROLLED_BACK " + Database.errorCode(rejected));
+                    audit.accept("order " + trace + " ROLLED_BACK " + Database.errorCode(rejected)
+                            + " 이번 요청의 신규 주문 저장을 취소했습니다.");
                     for (int j = 0; j < writes.size(); j++) {
                         int i = writes.get(j);
                         rejectedRow(i, slots.get(i), j == rejected.position() ? reason : Order.Outcome.ROLLED_BACK);
@@ -233,7 +235,8 @@ public final class OrderService implements AutoCloseable {
                     numbers.releaseRolledBack(writes.stream().map(slots::get).toList());
                     return false;
                 } catch (Database.ConnectionUnavailable offline) {
-                    audit.accept("order " + trace + " CONNECTION_UNAVAILABLE " + Database.errorCode(offline));
+                    audit.accept("order " + trace + " CONNECTION_UNAVAILABLE " + Database.errorCode(offline)
+                            + " 주문 DB에 연결하지 못했습니다.");
                     for (int i : writes) {
                         rejectedRow(i, slots.get(i), Order.Outcome.ORDER_ACCEPT_ERROR);
                     }
@@ -277,7 +280,17 @@ public final class OrderService implements AutoCloseable {
 
         private void recordRow(Row row) {
             rows.add(row);
-            audit.accept("order " + trace + " " + row.status() + " " + row.receipt() + " item=" + row.itemIndex());
+            String message = switch (row.status()) {
+                case CREATED -> "주문을 저장했습니다.";
+                case REPLAY -> "기존 주문을 확인했습니다.";
+                case CONFLICT -> "기존 주문과 내용이 다릅니다.";
+                case FIELD_TOO_LONG -> "저장할 수 있는 길이를 넘었습니다.";
+                case ROLLED_BACK -> "저장을 취소했습니다.";
+                case ORDER_ACCEPT_ERROR -> "주문 저장을 확인하지 못했습니다.";
+                case ORDER_REPLAY_LOOKUP -> "기존 주문을 조회하지 못했습니다.";
+            };
+            audit.accept("order " + trace + " " + row.status() + " " + row.receipt() + " item=" + row.itemIndex() + " "
+                    + message);
         }
 
         private void issue(String code, int index) {
@@ -287,7 +300,7 @@ public final class OrderService implements AutoCloseable {
         }
 
         private void logIssue(OrderIssue issue) {
-            audit.accept("order " + trace + " " + issue.code() + " index=" + issue.index());
+            audit.accept("order " + trace + " " + issue.code() + " index=" + issue.index() + " " + issue.message());
         }
 
         OrderResult result() {

@@ -19,6 +19,7 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -99,7 +100,7 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @Test
-    void orderLookupReturnsOnlyStatusAndReceipt() throws Exception {
+    void orderLookupExplainsTheStatusWithoutExposingTheOrder() throws Exception {
         var lookup = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + api.port() + "/orders/A000"))
                 .build();
         assertEquals(
@@ -108,9 +109,32 @@ class OrderControllerTest extends OrderTestSupport {
         var response = CLIENT.send(lookup, HttpResponse.BodyHandlers.ofString());
         assertEquals(200, response.statusCode());
         var body = com.google.gson.JsonParser.parseString(response.body()).getAsJsonObject();
-        assertEquals(java.util.Set.of("status", "receipt"), body.keySet());
+        assertEquals(java.util.Set.of("status", "receipt", "message"), body.keySet());
         assertEquals("PENDING", body.get("status").getAsString());
+        assertTrue(body.get("message").getAsString().contains("다시 조회"));
         assertEquals(orders.find("A000").receipt(), body.get("receipt").getAsString());
+    }
+
+    @Test
+    void missingOrderAndUnknownShipmentStatusHaveDifferentExplanations() throws Exception {
+        var lookup = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + api.port() + "/orders/A000"))
+                .build();
+        var missing = CLIENT.send(lookup, HttpResponse.BodyHandlers.ofString());
+        assertEquals(404, missing.statusCode());
+        assertTrue(missing.body().contains("ORDER_NOT_FOUND"));
+        assertTrue(missing.body().contains("주문번호"));
+        assertTrue(post("/missing", "").body().contains("ROUTE_NOT_FOUND"));
+        assertEquals(201, order(xml).statusCode());
+        for (String status : List.of("NULL", "'unrecognized'")) {
+            orders.db().transaction(c -> update(c, "UPDATE ORDER_TB SET STATUS=" + status));
+            var existing = CLIENT.send(lookup, HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, existing.statusCode());
+            var json = com.google.gson.JsonParser.parseString(existing.body()).getAsJsonObject();
+            assertEquals("UNKNOWN", json.get("status").getAsString());
+            assertEquals(orders.find("A000").receipt(), json.get("receipt").getAsString());
+            assertTrue(json.get("message").getAsString().contains("배송 상태"));
+            assertFalse(existing.body().contains("unrecognized"));
+        }
     }
 
     @Test
@@ -119,7 +143,11 @@ class OrderControllerTest extends OrderTestSupport {
         assertEquals(201, created.statusCode());
         var replay = order(xml.replace("  ", ""));
         assertEquals(200, replay.statusCode());
-        assertEquals(created.body().replace("CREATED", "REPLAY"), replay.body());
+        assertTrue(created.body().contains("저장을 확인했습니다"));
+        assertTrue(replay.body().contains("새 주문은 추가하지 않았습니다"));
+        assertEquals(
+                batch(created).toString().replace("CREATED", "REPLAY"),
+                batch(replay).toString());
         assertNotEquals(
                 created.headers().firstValue("X-Trace-Id"), replay.headers().firstValue("X-Trace-Id"));
         assertEquals(409, order(xml.replace("테스트", "변경")).statusCode());
@@ -160,7 +188,9 @@ class OrderControllerTest extends OrderTestSupport {
         assertEquals(201, second.statusCode());
         var key = first.headers().firstValue("Idempotency-Key").orElseThrow();
         assertNotEquals(key, second.headers().firstValue("Idempotency-Key").orElseThrow());
-        assertEquals(first.body().replace("CREATED", "REPLAY"), order(xml, key).body());
+        assertEquals(
+                batch(first).toString().replace("CREATED", "REPLAY"),
+                batch(order(xml, key)).toString());
         assertEquals(2, orders.pending(null, 3).size());
         var exported = post("/exports", "");
         assertEquals(201, exported.statusCode());
@@ -505,8 +535,18 @@ class OrderControllerTest extends OrderTestSupport {
                         .get("itemIndex")
                         .getAsInt());
         String trace = reply.headers().firstValue("X-Trace-Id").orElseThrow();
-        assertTrue(lines.contains("order " + trace + " MISSING_HEADER index=2"));
-        assertTrue(lines.contains("order " + trace + " UNUSED_HEADER index=1"));
+        String summary = parsed.get("message").getAsString();
+        assertTrue(summary.contains("1건은 배송 보류"));
+        assertTrue(summary.contains("고객 정보가 1건"));
+        assertTrue(lines.stream().anyMatch(line -> line.contains(trace) && line.endsWith(summary)));
+        for (var issue : issues) {
+            var detail = issue.getAsJsonObject();
+            String reason = detail.get("message").getAsString();
+            assertFalse(reason.isBlank());
+            assertTrue(
+                    lines.contains("order " + trace + " " + detail.get("code").getAsString() + " index="
+                            + detail.get("index").getAsInt() + " " + reason));
+        }
         assertFalse(reply.body().contains("book"));
         assertFalse(reply.body().contains("u3"));
         var id = orderResult
@@ -569,7 +609,9 @@ class OrderControllerTest extends OrderTestSupport {
         var replay = order(body);
         assertEquals(200, replay.statusCode());
         assertTrue(replies.stream()
-                .allMatch(r -> r.body().replace("CREATED", "REPLAY").equals(replay.body())));
+                .allMatch(r -> batch(r).toString()
+                        .replace("CREATED", "REPLAY")
+                        .equals(batch(replay).toString())));
         assertEquals(409, order(xml).statusCode());
         assertEquals(3, orders.pending(null, 10).size());
         assertEquals(201, order(body, "another").statusCode());
@@ -616,7 +658,9 @@ class OrderControllerTest extends OrderTestSupport {
         for (int i = 0; i < 4; i++) {
             var replay = post("/orders", xml, "Content-Type", "application/xml", "Idempotency-Key", "purchase-" + i);
             assertEquals(200, replay.statusCode());
-            assertEquals(concurrent.get(i).body().replace("CREATED", "REPLAY"), replay.body());
+            assertEquals(
+                    batch(concurrent.get(i)).toString().replace("CREATED", "REPLAY"),
+                    batch(replay).toString());
         }
         assertEquals(5, orders.pending(null, 10).size());
     }
@@ -644,7 +688,9 @@ class OrderControllerTest extends OrderTestSupport {
         assertEquals(409, order(requestXml).statusCode());
         var replay = order(requestXml, "new");
         assertEquals(200, replay.statusCode());
-        assertEquals(response.body().replace("CREATED", "REPLAY"), replay.body());
+        assertEquals(
+                batch(response).toString().replace("CREATED", "REPLAY"),
+                batch(replay).toString());
         assertEquals(5, orders.pending(null, 6).size());
     }
 
@@ -763,7 +809,8 @@ class OrderControllerTest extends OrderTestSupport {
                 .toList();
         assertEquals(java.util.List.of(index), skipped);
         var trace = reply.headers().firstValue("X-Trace-Id").orElseThrow();
-        assertTrue(lines.contains("order " + trace + " NOT_PROCESSED index=" + index));
+        assertTrue(
+                lines.stream().anyMatch(s -> s.startsWith("order " + trace + " NOT_PROCESSED index=" + index + " ")));
     }
 
     @Test
@@ -901,7 +948,9 @@ class OrderControllerTest extends OrderTestSupport {
                 .replace("TEMP", fields.get(1)));
         assertEquals(201, first.statusCode());
         assertEquals(409, swapped.statusCode());
-        assertEquals(first.body().replace("CREATED", "REPLAY"), order(body).body());
+        assertEquals(
+                batch(first).toString().replace("CREATED", "REPLAY"),
+                batch(order(body)).toString());
         assertEquals(2, orders.pending(null, 10).size());
     }
 

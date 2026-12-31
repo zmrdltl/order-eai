@@ -51,7 +51,7 @@ public final class ShipmentSyncJob implements Runnable {
                 }
             }
         } catch (SQLException | RuntimeException failure) {
-            audit.accept("shipment SCAN_FAILED " + cause(failure));
+            audit.accept("shipment SCAN_FAILED " + cause(failure) + " 대기 주문을 읽지 못했습니다. 다음 주기에 다시 확인합니다.");
         }
     }
 
@@ -73,11 +73,20 @@ public final class ShipmentSyncJob implements Runnable {
             try {
                 var state = orders.processPending(id, this::syncShipment);
                 if (state != null) {
-                    audit.accept(trace + state);
+                    String message = state == OrderRepository.Status.SENT
+                            ? "배송 DB 반영과 주문 상태 갱신을 마쳤습니다."
+                            : "배송을 보류했습니다. 같은 접수번호의 사유를 확인하세요.";
+                    audit.accept(trace + message + " " + state);
                 }
                 return true;
             } catch (SQLException | RuntimeException failure) {
-                audit.accept(trace + stage + " " + cause(failure) + " RETRY");
+                String action = switch (stage) {
+                    case "ORDER_READ" -> "주문 조회";
+                    case "SHIPMENT_WRITE" -> "배송 저장";
+                    default -> "주문 상태 갱신";
+                };
+                audit.accept(
+                        trace + stage + " " + cause(failure) + " " + action + " 중 오류가 발생했습니다. 다음 주기에 다시 확인합니다. RETRY");
                 return !connectionFailure(failure);
             }
         }
@@ -87,18 +96,18 @@ public final class ShipmentSyncJob implements Runnable {
             Order order = row.order();
             String reason;
             if (order.itemId() == null || order.itemId().isBlank()) {
-                reason = "ITEM_MISSING";
+                reason = "상품번호가 없습니다. ITEM_MISSING";
             } else if (order.address() == null || order.address().isBlank()) {
-                reason = "ADDRESS_MISSING";
+                reason = "주소가 없습니다. ADDRESS_MISSING";
             } else if (!Order.ID.matcher(order.orderId()).matches()) {
-                reason = "INVALID_ORDER_ID";
+                reason = "주문번호 형식이 올바르지 않습니다. INVALID_ORDER_ID";
             } else if (!destination.ensure(orders.applicantKey(), row)) {
-                reason = "SHIPMENT_CONFLICT";
+                reason = "기존 배송 기록과 주문 정보가 다릅니다. SHIPMENT_CONFLICT";
             } else {
                 reason = null;
             }
 
-            audit.accept(trace + (reason == null ? "SHIPMENT_CONFIRMED" : reason));
+            audit.accept(trace + (reason == null ? "배송 DB에서 주문과 일치하는 기록을 확인했습니다. SHIPMENT_CONFIRMED" : reason));
             stage = "ORDER_STATUS";
             return reason == null ? OrderRepository.Status.SENT : OrderRepository.Status.BLOCKED;
         }
