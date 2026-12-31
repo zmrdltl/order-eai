@@ -29,7 +29,8 @@ class SchemaTest {
                         "ADDRESS",
                         "ITEM_NAME",
                         "PRICE",
-                        "STATUS"));
+                        "STATUS"),
+                "CREATE_TIME");
     }
 
     @Test
@@ -38,14 +39,15 @@ class SchemaTest {
                 root,
                 "shipments",
                 "SHIPMENT_TB",
-                List.of("SHIPMENT_ID", "APPLICANT_KEY", "ORDER_ID", "ITEM_ID", "ADDRESS"));
+                List.of("SHIPMENT_ID", "APPLICANT_KEY", "ORDER_ID", "ITEM_ID", "ADDRESS"),
+                "CREATE_DATE");
     }
 
-    private void verify(Path root, String schema, String table, List<String> columns) throws Exception {
+    private void verify(Path root, String schema, String table, List<String> columns, String created) throws Exception {
         List<String> key = columns.subList(0, 2);
         String expected = "CREATE TABLE " + table + " ("
                 + columns.stream().map(name -> name + " VARCHAR2(100)").collect(Collectors.joining(", "))
-                + ", PRIMARY KEY (" + String.join(", ", key) + "));";
+                + ", " + created + " TIMESTAMP(6) DEFAULT SYSDATE, PRIMARY KEY (" + String.join(", ", key) + "));";
         String sql = Files.readString(Path.of("src/main/resources", schema + ".sql"));
         assertEquals(
                 expected, sql.strip().replaceAll("\\s+", " ").replace("( ", "(").replace(" )", ")"));
@@ -64,13 +66,20 @@ class SchemaTest {
                         while (rs.next()) {
                             String name = rs.getString("COLUMN_NAME");
                             names.add(name);
-                            assertEquals(Types.VARCHAR, rs.getInt("DATA_TYPE"));
-                            assertEquals(100, rs.getInt("COLUMN_SIZE"));
                             assertEquals(key.contains(name) ? "NO" : "YES", rs.getString("IS_NULLABLE"));
-                            assertNull(rs.getString("COLUMN_DEF"));
+                            if (name.equals(created)) {
+                                assertEquals(Types.TIMESTAMP, rs.getInt("DATA_TYPE"));
+                                assertEquals("SYSDATE", rs.getString("COLUMN_DEF"));
+                            } else {
+                                assertEquals(Types.VARCHAR, rs.getInt("DATA_TYPE"));
+                                assertEquals(100, rs.getInt("COLUMN_SIZE"));
+                                assertNull(rs.getString("COLUMN_DEF"));
+                            }
                         }
                     }
-                    assertEquals(columns, names);
+                    var expectedNames = new ArrayList<>(columns);
+                    expectedNames.add(created);
+                    assertEquals(expectedNames, names);
                     var keys = new TreeMap<Integer, String>();
                     try (var rs = meta.getPrimaryKeys(null, "PUBLIC", table)) {
                         while (rs.next()) {

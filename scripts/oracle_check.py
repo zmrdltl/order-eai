@@ -16,6 +16,7 @@ IMAGE = "gvenzl/oracle-free@sha256:cebd977833411a42170777d8e9ccf616a028a2bb137ae
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("ORDER_EAI_")}
 TAG = "order-eai-" + secrets.token_hex(6)
+CREATED = {"ORDERS": "CREATE_TIME", "SHIPMENTS": "CREATE_DATE"}
 
 
 def docker(*args, sql=None, extra=None, timeout=60):
@@ -82,19 +83,51 @@ grant select,insert,update on EAI_OWNER.{table} to EAI_TEST;
 create synonym EAI_TEST.{table} for EAI_OWNER.{table};""")
     version = query(container, "select version_full from v$instance;")
     assert re.fullmatch(r"[\d.]+", version)
-    definitions = query(container, """select column_name||' '||data_type||' '||data_length||' '||char_used||' '||nullable
+    definitions = query(container, """select column_name||' '||data_type||' '||
+case when data_type='VARCHAR2' then data_length||' '||char_used||' ' end||nullable
 from dba_tab_columns where owner='EAI_OWNER' order by column_id;""")
     columns = re.findall(r"(\w+)\s+VARCHAR2\(100\)", ddl)
     assert len(columns) == (9 if side == "ORDERS" else 5)
-    assert [line.split() for line in definitions.splitlines()] == [
+    created = CREATED[side]
+    expected = [
         [column, "VARCHAR2", "100", "B", "N" if i < 2 else "Y"] for i, column in enumerate(columns)]
+    expected.append([created, "TIMESTAMP(6)", "Y"])
+    assert [line.split() for line in definitions.splitlines()] == expected
+    assert query(container, f"""select data_default from dba_tab_columns
+where owner='EAI_OWNER' and table_name='{table}' and column_name='{created}';""") == "SYSDATE"
     pk = query(container, """select c.column_name from dba_cons_columns c join dba_constraints k
 on c.constraint_name=k.constraint_name and c.owner=k.owner
 where k.owner='EAI_OWNER' and k.constraint_type='P' order by c.position;""")
     assert pk.split() == columns[:2]
-    print(f"Oracle {version} {table} 컬럼 {len(columns)}개와 기본키 확인", flush=True)
+    print(f"Oracle {version} {table} 컬럼 {len(expected)}개와 기본키, {created} 기본값 확인", flush=True)
     values = dict(USER="EAI_TEST", PORT=binding.split(":")[1], SERVICE="FREEPDB1", PASSWORD=secret)
     return {"ORDER_EAI_" + side + "_" + k: v for k, v in values.items()}
+
+
+def check_today(container, side, table):
+    # 일회용 DB에서 시각 경계와 다른 사용자의 행을 넣고 실제 조회 파일을 실행한다.
+    created = CREATED[side]
+    keys = "ORDER_ID" if side == "ORDERS" else "ORDER_ID, SHIPMENT_ID"
+    report = (ROOT / "scripts" / f"today-{side.lower()}.sql").read_text(encoding="utf-8")
+    report = report.strip().removesuffix(";")
+    rows = [
+        ("A000", "mine", "TRUNC(SYSDATE) - INTERVAL '1' SECOND"),
+        ("A001", "mine", "TRUNC(SYSDATE)"),
+        ("A002", "mine", "CAST(TRUNC(SYSDATE) + 1 AS TIMESTAMP) - INTERVAL '0.000001' SECOND"),
+        ("A003", "mine", "TRUNC(SYSDATE) + 1"),
+        ("A004", "other", "TRUNC(SYSDATE)"),
+    ]
+    inserts = []
+    for number, owner, instant in rows:
+        ids = f"'{number}'" if side == "ORDERS" else f"'{number}', '{number}'"
+        inserts.append(f"into {table} ({keys}, APPLICANT_KEY, {created}) values ({ids}, '{owner}', {instant})")
+    result = query(container, f"""alter session set current_schema=EAI_OWNER;
+variable applicant_key varchar2(100)
+exec :applicant_key := 'mine';
+insert all {' '.join(inserts)} select 1 from dual;
+select order_id from ({report}) order by order_id;
+rollback;""")
+    assert result.split() == ["A001", "A002"], f"{table} 당일 조회 범위 오류"
 
 
 def verify(baseline):
@@ -132,11 +165,14 @@ def verify(baseline):
             ftp_smoke.run(Path(folder), settings)
         for side, container in instances.items():
             expected = "4" if side == "ORDERS" else "3"
-            assert query(container, f"select count(*) from EAI_OWNER.{tables[side]} where APPLICANT_KEY='{key}';") == expected
+            counts = query(container, f"""select count(*)||' '||count({CREATED[side]})
+from EAI_OWNER.{tables[side]} where APPLICANT_KEY='{key}';""")
+            assert counts.split() == [expected, expected]
+            check_today(container, side, tables[side])
         assert query(instances["ORDERS"], f"""select count(*) from EAI_OWNER.ORDER_TB
 where APPLICANT_KEY='{key}' and ORDER_ID='A003' and STATUS='BLOCKED' and USER_ID='other'
 and NAME is null and ADDRESS is null;""") == "1"
-        print("Oracle 주문 4건, 배송 3건과 이름·주소가 없는 배송 보류 1건을 확인했습니다.")
+        print("Oracle 주문 4건, 배송 3건, 배송 보류 1건과 두 테이블의 자동 시각 기록·당일 조회를 확인했습니다.")
 
 
 if __name__ == "__main__":
