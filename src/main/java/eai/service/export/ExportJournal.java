@@ -59,21 +59,21 @@ public final class ExportJournal {
         }
     }
 
-    record Progress(State state, boolean legacy) {}
-
-    Progress readState() throws IOException {
+    State readState() throws IOException {
         if (Files.notExists(state)) {
             if (!needsSnapshot()) {
                 throw new IOException("missing export state");
             }
             writeState(State.PREPARING);
-            return new Progress(State.PREPARING, false);
+            return State.PREPARING;
         }
         try {
             String value = Files.readString(state);
             String prefix = receipt + "\n";
-            boolean legacy = !value.startsWith(prefix);
-            return new Progress(State.valueOf(legacy ? value : value.substring(prefix.length())), legacy);
+            if (!value.startsWith(prefix)) {
+                throw new IOException("export receipt mismatch");
+            }
+            return State.valueOf(value.substring(prefix.length()));
         } catch (IllegalArgumentException invalid) {
             throw new IOException("invalid export state");
         }
@@ -92,33 +92,16 @@ public final class ExportJournal {
         byte[] create() throws SQLException;
     }
 
-    byte[] snapshot(Progress progress, Report report) throws IOException, SQLException {
-        if (progress.state() == State.PREPARING && needsSnapshot()) {
+    byte[] snapshot(State current, Report report) throws IOException, SQLException {
+        if (current == State.PREPARING && needsSnapshot()) {
             byte[] data = report.create();
             writeSnapshot(data);
             return data;
         }
         byte[] data = Files.readAllBytes(snapshot);
-        byte[] expected = digest(receipt, data);
-        if (progress.legacy() && Files.notExists(checksum)) {
-            // 검증값이 없던 버전은 현재 조회 결과와 바이트 단위로 같을 때만 복구한다.
-            if (!MessageDigest.isEqual(data, report.create())) {
-                throw new IOException("unverified legacy snapshot");
-            }
-        } else {
-            byte[] stored = Files.readAllBytes(checksum);
-            if (MessageDigest.isEqual(expected, stored)) {
-                return data;
-            }
-            if (!progress.legacy() || !MessageDigest.isEqual(digest("", data), stored)) {
-                throw new IOException("export snapshot mismatch");
-            }
-            // 빈 목록에는 접수번호가 없다. 이때도 조회 결과가 같은지 확인한다.
-            if (!ReportCsv.belongsTo(data, receipt) && !MessageDigest.isEqual(data, report.create())) {
-                throw new IOException("export snapshot mismatch");
-            }
+        if (!MessageDigest.isEqual(digest(receipt, data), Files.readAllBytes(checksum))) {
+            throw new IOException("export snapshot mismatch");
         }
-        replace(checksum, expected);
         return data;
     }
 

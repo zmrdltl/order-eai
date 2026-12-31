@@ -2,7 +2,6 @@ package eai.service.order;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import eai.dto.ParsedOrders;
 import eai.model.Receipt;
 import eai.repository.OrderRepository;
 import java.nio.file.Path;
@@ -107,20 +106,16 @@ class OrderNumbersTest extends OrderTestSupport {
     }
 
     @Test
-    void legacyReservationBlocksOnlyItsOriginalKeyAndKeepsItsNumber() throws Exception {
-        var line = new ParsedOrders.Line(1, "demo", "SKU42", "테스트", "가상 배송지", "연필", "1200");
-        var input = new ParsedOrders("xml", List.of(line), 0, 0, List.of());
+    void refusesLineHistoryWithoutAllocatingNumbers() throws Exception {
         String scope = Receipt.of("numbers", orders.applicantKey(), "");
-        try (var store =
-                org.h2.mvstore.MVStore.open(root.resolve(scope + ".mv.db").toString())) {
-            store.openMap("lines").put(Receipt.of("line", "old", "demo\0SKU42"), 0);
+        String file = root.resolve(scope + ".mv.db").toString();
+        try (var store = org.h2.mvstore.MVStore.open(file)) {
+            store.openMap("lines").put("one", 0);
         }
-        try (var ids = new OrderNumbers(root, orders)) {
-            assertThrows(OrderService.RequestConflict.class, () -> ids.checkLegacy("old", input));
-            ids.checkLegacy("new", input);
-            assertEquals(
-                    "A001",
-                    ids.reserve("request", "contents", List.of("two.1")).get(0).id());
+        assertThrows(OrderService.IncompatibleHistory.class, () -> new OrderNumbers(root, orders));
+        try (var store = org.h2.mvstore.MVStore.open(file)) {
+            assertEquals(0, store.openMap("lines").get("one"));
+            assertFalse(store.hasMap("positions"));
         }
     }
 

@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class ExportServiceTest extends OrderTestSupport {
     @TempDir
@@ -98,9 +99,9 @@ class ExportServiceTest extends OrderTestSupport {
         });
         var receipt = exports.receipt("closing");
         Path dir = Files.createDirectories(journal.resolve(receipt));
-        Files.writeString(dir.resolve("state"), "PREPARING");
         String original = "report_id,order_id,item_id,price\r\n" + receipt + ",A001,SKU42,1\r\n";
         ExportJournal.locked(journal, receipt, entry -> {
+            entry.writeState(ExportJournal.State.PREPARING);
             entry.writeSnapshot(original.getBytes(StandardCharsets.UTF_8));
             return null;
         });
@@ -144,55 +145,16 @@ class ExportServiceTest extends OrderTestSupport {
     }
 
     @ParameterizedTest
-    @CsvSource({"PREPARING,false", "READY,false", "READY,true"})
-    void legacySnapshotMustMatchIndependentEvidence(String state, boolean withDigest) throws Exception {
-        orders.accept(sample("A001", 1));
-        var exports = new ExportService(orders, journal, (id, bytes) -> Upload.Outcome.SENT);
-        var receipt = exports.receipt("legacy");
-        var dir = Files.createDirectories(journal.resolve(receipt));
-        Files.writeString(dir.resolve("state"), state);
-        byte[] original = ReportCsv.create(orders, receipt, ignored -> {});
-        Files.write(dir.resolve("snapshot.csv"), original);
-        if (withDigest) {
-            Files.write(
-                    dir.resolve("snapshot.sha256"),
-                    java.security.MessageDigest.getInstance("SHA-256").digest(original));
-            orders.accept(sample("A002", 2));
-        }
-        assertEquals(ExportJournal.State.SENT, exports.request("legacy").state());
-        assertFalse(exports.request("legacy").created());
-        assertArrayEquals(original, Files.readAllBytes(dir.resolve("snapshot.csv")));
-    }
-
-    @Test
-    void emptyLegacyReportNeedsAnEmptyOrderList() throws Exception {
-        var exports = new ExportService(orders, journal, (id, bytes) -> Upload.Outcome.SENT);
-        for (var key : java.util.List.of("empty", "changed")) {
-            var id = exports.receipt(key);
-            var dir = Files.createDirectories(journal.resolve(id));
-            var empty = ReportCsv.create(orders, id, ignored -> {});
-            Files.writeString(dir.resolve("state"), "READY");
-            Files.write(dir.resolve("snapshot.csv"), empty);
-            Files.write(
-                    dir.resolve("snapshot.sha256"),
-                    java.security.MessageDigest.getInstance("SHA-256").digest(empty));
-        }
-        assertEquals(ExportJournal.State.SENT, exports.request("empty").state());
-        orders.accept(sample("A001", 1));
-        assertThrows(java.io.UncheckedIOException.class, () -> exports.request("changed"));
-    }
-
-    @Test
-    void unverifiedLegacySnapshotWithDifferentRowsIsPreserved() throws Exception {
+    @EnumSource(ExportJournal.State.class)
+    void stateWithoutReceiptNeverTriggersUpload(ExportJournal.State state) throws Exception {
         var exports = new ExportService(orders, journal, (id, bytes) -> fail("unexpected upload"));
-        var receipt = exports.receipt("legacy");
+        var receipt = exports.receipt("existing");
         var dir = Files.createDirectories(journal.resolve(receipt));
-        Files.writeString(dir.resolve("state"), "PREPARING");
-        orders.accept(sample("A001", 1));
+        Files.writeString(dir.resolve("state"), state.name());
         byte[] original = ReportCsv.create(orders, receipt, ignored -> {});
         Files.write(dir.resolve("snapshot.csv"), original);
-        orders.accept(sample("A002", 2));
-        assertThrows(java.io.UncheckedIOException.class, () -> exports.request("legacy"));
+        assertThrows(java.io.UncheckedIOException.class, () -> exports.request("existing"));
+        assertEquals(state.name(), Files.readString(dir.resolve("state")));
         assertArrayEquals(original, Files.readAllBytes(dir.resolve("snapshot.csv")));
         assertFalse(Files.exists(dir.resolve("snapshot.sha256")));
     }

@@ -29,12 +29,11 @@ public record ExportService(
     }
 
     private Job publish(ExportJournal entry, String receipt) throws IOException, SQLException {
-        var progress = entry.readState();
-        State current = progress.state();
+        State current = entry.readState();
         return switch (current) {
             case SENDING, SENT, UNCERTAIN -> new Job(receipt, current, false);
             case PREPARING, READY -> {
-                byte[] data = entry.snapshot(progress, () -> ReportCsv.create(orders, receipt, audit));
+                byte[] data = entry.snapshot(current, () -> ReportCsv.create(orders, receipt, audit));
                 if (current == State.PREPARING) {
                     entry.writeState(State.READY);
                     audit.accept("export " + receipt + " SNAPSHOT_READY");

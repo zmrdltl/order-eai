@@ -1,6 +1,5 @@
 package eai.service.order;
 
-import eai.dto.ParsedOrders;
 import eai.model.Order;
 import eai.model.Receipt;
 import eai.repository.OrderRepository;
@@ -34,7 +33,6 @@ final class OrderNumbers implements AutoCloseable {
     private final Map<String, Slot> confirmed = new ConcurrentHashMap<>();
     private final BitSet used = new BitSet(LIMIT);
     private final Map<String, String> requests;
-    private final Map<String, Integer> legacy;
     private final Object writer = new Object();
     private final AtomicLong changed = new AtomicLong();
     private volatile long saved;
@@ -48,18 +46,17 @@ final class OrderNumbers implements AutoCloseable {
                 .autoCommitDisabled()
                 .open();
         try {
-            legacy = store.openMap("lines");
+            if (store.hasMap("lines") && !store.openMap("lines").isEmpty()) {
+                throw new OrderService.IncompatibleHistory();
+            }
             requests = store.openMap("requests");
             assigned = store.openMap("positions");
-            for (int n : legacy.values()) {
-                used.set(n);
-            }
             pending = store.openMap("pending");
             for (int n : assigned.values()) {
                 used.set(n);
             }
             orders.forEachNumber(this::markExisting);
-        } catch (SQLException | RuntimeException failure) {
+        } catch (IOException | SQLException | RuntimeException failure) {
             store.closeImmediately();
             throw failure;
         }
@@ -82,24 +79,12 @@ final class OrderNumbers implements AutoCloseable {
         return true;
     }
 
-    // 구버전의 상품별 기록은 원래 파일 전체와 대조할 수 없다.
-    void checkLegacy(String key, ParsedOrders input) throws OrderService.RequestConflict {
-        if (legacy.isEmpty()) {
-            return;
-        }
-        for (var line : input.lines()) {
-            if (legacy.containsKey(Receipt.of("line", key, line.userId() + "\0" + line.itemId()))) {
-                throw new OrderService.RequestConflict();
-            }
-        }
-    }
-
     String assignedId(String token) {
         Integer n = assigned.get(token);
         return n == null ? null : id(n);
     }
 
-    // 미확정 예약이 남아 있을 때만 교체한다. 구버전의 번호는 보수적으로 유지한다.
+    // 미확정 예약이 남아 있을 때만 교체한다.
     boolean isPending(Slot slot) {
         return Integer.valueOf(index(slot.id())).equals(pending.get(slot.token()));
     }

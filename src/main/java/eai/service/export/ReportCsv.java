@@ -14,13 +14,6 @@ public final class ReportCsv {
 
     private ReportCsv() {}
 
-    // 이전 검증값은 파일 내용만 확인하므로 CSV에 기록한 접수번호도 대조한다.
-    static boolean belongsTo(byte[] data, String receipt) {
-        String csv = new String(data, StandardCharsets.UTF_8);
-        String prefix = receipt + ",";
-        return csv.startsWith(HEADER + prefix) && csv.lines().skip(1).allMatch(line -> line.startsWith(prefix));
-    }
-
     public static final class InvalidRow extends SQLException {
         @Serial
         private static final long serialVersionUID = 1L;

@@ -29,6 +29,11 @@ public final class OrderService implements AutoCloseable {
     public static final String EXHAUSTED = "ORDER_NUMBERS_EXHAUSTED";
     public static final String MISSING_HISTORY = "ORDER_HISTORY_MISSING";
 
+    public static final class IncompatibleHistory extends IOException {
+        @Serial
+        private static final long serialVersionUID = 1L;
+    }
+
     public static final class JournalUnavailable extends Exception {
         @Serial
         private static final long serialVersionUID = 1L;
@@ -84,8 +89,6 @@ public final class OrderService implements AutoCloseable {
                     progress.save(confirmed, true);
                     return progress.result();
                 }
-            } else {
-                numbers.checkLegacy(key, input);
             }
             synchronized (locks[Math.floorMod(request.hashCode(), locks.length)]) {
                 progress.reserveAndSave(request, tokens);

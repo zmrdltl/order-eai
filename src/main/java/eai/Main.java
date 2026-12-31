@@ -111,6 +111,9 @@ public final class Main {
     }
 
     private static String startupMessage(Exception failure) {
+        if (failure instanceof OrderService.IncompatibleHistory) {
+            return "요청별 주문번호 기록이 필요합니다. local/run/numbers를 지우지 말고 기존 주문과 배정 기록을 대조하세요.";
+        }
         if (failure instanceof MVStoreException store && store.getErrorCode() == DataUtils.ERROR_FILE_LOCKED) {
             return "다른 앱이 주문번호 기록을 사용 중입니다. 실행 중인 앱을 먼저 종료하세요.";
         }
