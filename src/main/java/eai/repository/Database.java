@@ -83,6 +83,8 @@ public final class Database implements AutoCloseable {
         pool.setConnectionProperty("oracle.net.CONNECT_TIMEOUT", "5000");
         pool.setConnectionProperty("oracle.jdbc.ReadTimeout", "10000");
         pool.setValidateConnectionOnBorrow(true);
+        // 방금 사용한 연결은 1초 동안 대여할 때마다 DB에 확인 요청을 보내지 않는다.
+        pool.setSecondsToTrustIdleConnection(1);
         return new Database(pool);
     }
 
@@ -123,6 +125,16 @@ public final class Database implements AutoCloseable {
             return source.getConnection();
         } catch (SQLException failure) {
             throw new ConnectionUnavailable(failure);
+        }
+    }
+
+    // 잠금 없는 단일 SELECT는 결과를 닫을 때 끝낸다. 쓰기와 FOR UPDATE는 transaction을 쓴다.
+    <T> T query(Work<T> read) throws SQLException {
+        try (var c = borrow()) {
+            if (!c.getAutoCommit()) {
+                c.setAutoCommit(true);
+            }
+            return read.run(c);
         }
     }
 

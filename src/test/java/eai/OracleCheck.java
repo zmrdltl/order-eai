@@ -57,9 +57,11 @@ class OracleCheck {
                             ignored -> {})
                     .run();
             assertEquals(OrderRepository.Status.PENDING, orders.find("A001").state());
+            assertEquals(OrderRepository.Status.PENDING, orders.findStatus("A001"));
             assertEquals(1, shipmentCount(stores.shipments(), applicantKey));
             new ShipmentSyncJob(orders, shipments::ensure, ignored -> {}).run();
             assertEquals(OrderRepository.Status.SENT, orders.find("A001").state());
+            assertEquals(OrderRepository.Status.SENT, orders.findStatus("A001"));
             assertEquals(1, shipmentCount(stores.shipments(), applicantKey));
             var exports = new ExportService(orders, journal, (id, bytes) -> {
                 assertEquals(

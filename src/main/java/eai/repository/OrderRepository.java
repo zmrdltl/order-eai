@@ -233,8 +233,20 @@ public record OrderRepository(Database db, String applicantKey) {
         }
     }
 
+    public Status findStatus(String id) throws SQLException {
+        return db.query(c -> {
+            try (var st = c.prepareStatement("SELECT STATUS FROM ORDER_TB WHERE APPLICANT_KEY=? AND ORDER_ID=?")) {
+                st.setString(1, applicantKey);
+                st.setString(2, id);
+                try (var rs = st.executeQuery()) {
+                    return rs.next() ? Status.read(rs.getString(1)) : null;
+                }
+            }
+        });
+    }
+
     public Stored find(String id) throws SQLException {
-        return db.transaction(c -> {
+        return db.query(c -> {
             try (var st = c.prepareStatement("SELECT * FROM ORDER_TB WHERE APPLICANT_KEY=? AND ORDER_ID=?")) {
                 st.setString(1, applicantKey);
                 st.setString(2, id);
@@ -246,7 +258,7 @@ public record OrderRepository(Database db, String applicantKey) {
     }
 
     public void forEachNumber(java.util.function.Consumer<String> consumer) throws SQLException {
-        scan("SELECT ORDER_ID FROM ORDER_TB WHERE APPLICANT_KEY=?", 512, row -> consumer.accept(row.getString(1)));
+        scan("SELECT ORDER_ID FROM ORDER_TB WHERE APPLICANT_KEY=?", row -> consumer.accept(row.getString(1)));
     }
 
     @FunctionalInterface
@@ -257,7 +269,7 @@ public record OrderRepository(Database db, String applicantKey) {
     public void forEachReportRow(ReportConsumer consumer) throws SQLException {
         scan("""
                 SELECT ORDER_ID, ITEM_ID, PRICE FROM ORDER_TB WHERE APPLICANT_KEY=? ORDER BY ORDER_ID
-                """, 100, row -> consumer.accept(row.getString(1), row.getString(2), row.getString(3)));
+                """, row -> consumer.accept(row.getString(1), row.getString(2), row.getString(3)));
     }
 
     @FunctionalInterface
@@ -265,11 +277,11 @@ public record OrderRepository(Database db, String applicantKey) {
         void read(ResultSet row) throws SQLException;
     }
 
-    private void scan(String sql, int fetchSize, RowReader reader) throws SQLException {
-        db.transaction(c -> {
+    private void scan(String sql, RowReader reader) throws SQLException {
+        db.query(c -> {
             try (var st = c.prepareStatement(sql)) {
                 st.setString(1, applicantKey);
-                st.setFetchSize(fetchSize);
+                st.setFetchSize(512);
                 try (var rows = st.executeQuery()) {
                     while (rows.next()) {
                         reader.read(rows);
@@ -281,7 +293,7 @@ public record OrderRepository(Database db, String applicantKey) {
     }
 
     public String lastPendingId() throws SQLException {
-        return db.transaction(c -> {
+        return db.query(c -> {
             try (var st = c.prepareStatement("""
                     SELECT MAX(ORDER_ID) FROM ORDER_TB WHERE APPLICANT_KEY=? AND STATUS='PENDING'
                     """)) {
@@ -299,7 +311,7 @@ public record OrderRepository(Database db, String applicantKey) {
     }
 
     public List<Stored> pending(String after, String through, int limit) throws SQLException {
-        return db.transaction(c -> {
+        return db.query(c -> {
             var rows = new ArrayList<Stored>();
             String sql = "SELECT * FROM ORDER_TB WHERE APPLICANT_KEY=? AND STATUS='PENDING'"
                     + (after == null ? "" : " AND ORDER_ID>?")

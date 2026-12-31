@@ -68,8 +68,8 @@ public final class OrderService implements AutoCloseable {
     }
 
     public OrderStatus findStatus(String id) throws SQLException {
-        var row = orders.find(id);
-        return row == null ? null : new OrderStatus(row.state().name(), row.receipt());
+        var state = orders.findStatus(id);
+        return state == null ? null : new OrderStatus(state.name(), Receipt.of("order", orders.applicantKey(), id));
     }
 
     public static final class RequestConflict extends Exception {

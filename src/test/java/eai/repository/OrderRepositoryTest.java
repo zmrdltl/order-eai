@@ -12,6 +12,17 @@ import org.junit.jupiter.api.Test;
 
 class OrderRepositoryTest extends OrderTestSupport {
     @Test
+    void statusLookupDistinguishesMissingAndUnknownAndRespectsApplicantKey() throws Exception {
+        orders.accept(sample("A001", 1));
+        var other = new OrderRepository(orders.db(), "other");
+        assertNull(other.findStatus("A001"));
+        assertEquals(OrderRepository.Status.PENDING, orders.findStatus("A001"));
+        orders.db().transaction(c -> update(c, "UPDATE ORDER_TB SET STATUS=NULL"));
+        assertEquals(OrderRepository.Status.UNKNOWN, orders.findStatus("A001"));
+        assertNull(orders.findStatus("A002"));
+    }
+
+    @Test
     void concurrentReplayFromSeparateInstances() throws Exception {
         var results = race(32, i -> new OrderRepository(orders.db(), "demo").accept(sample("A001", 10)));
         assertEquals(1, results.stream().filter(r -> r.result() == CREATED).count());

@@ -34,7 +34,7 @@ public record ShipmentRepository(Database db) {
             if (!Database.duplicate(failure)) {
                 throw failure;
             }
-            return db.transaction(c -> {
+            return db.query(c -> {
                 try (var st = c.prepareStatement("""
                         SELECT ORDER_ID, ITEM_ID, ADDRESS FROM SHIPMENT_TB
                         WHERE SHIPMENT_ID=? AND APPLICANT_KEY=?
