@@ -52,21 +52,21 @@ class ExportServiceTest extends OrderTestSupport {
 
     @Test
     void reportKeepsLeadingZerosAndRejectsControlCharacters() throws Exception {
-        orders.accept(new Order("A001", null, "I1", null, null, null, "001200"));
+        seed(new Order("A001", null, "I1", null, null, null, "001200"));
         var exports = new ExportService(orders, journal, (id, bytes) -> {
             assertTrue(new String(bytes, StandardCharsets.UTF_8).endsWith(",A001,I1,001200\r\n"));
             return Upload.Outcome.SENT;
         });
         assertEquals(ExportJournal.State.SENT, exports.request("one").state());
-        orders.accept(new Order("B001", null, "I2", null, null, null, "1\n2"));
+        seed(new Order("B001", null, "I2", null, null, null, "1\n2"));
         assertThrows(ReportCsv.InvalidRow.class, () -> exports.request("two"));
     }
 
     @Test
     void escapesFormulaPrefixesWithoutChangingSignedNumbers() throws Exception {
-        orders.accept(new Order("A001", null, "@SKU", null, null, null, "-12.50"));
-        orders.accept(new Order("A002", null, "－세트", null, null, null, "+002"));
-        orders.accept(new Order("A003", null, "-\"B\"", null, null, null, "＝1+1"));
+        seed(new Order("A001", null, "@SKU", null, null, null, "-12.50"));
+        seed(new Order("A002", null, "－세트", null, null, null, "+002"));
+        seed(new Order("A003", null, "-\"B\"", null, null, null, "＝1+1"));
         var exports = new ExportService(orders, journal, (id, bytes) -> {
             String csv = new String(bytes, StandardCharsets.UTF_8);
             assertTrue(csv.contains(",A001,\"\t@SKU\",-12.50\r\n"));
@@ -79,7 +79,7 @@ class ExportServiceTest extends OrderTestSupport {
 
     @Test
     void quotesFieldsAndPreservesPriceText() throws Exception {
-        orders.accept(new Order("A001", null, "한정/판,\"A\"", null, null, null, "1,200.00"));
+        seed(new Order("A001", null, "한정/판,\"A\"", null, null, null, "1,200.00"));
         var exports = new ExportService(orders, journal, (id, bytes) -> {
             assertTrue(new String(bytes, StandardCharsets.UTF_8).endsWith(",A001,\"한정/판,\"\"A\"\"\",\"1,200.00\"\r\n"));
             return Upload.Outcome.SENT;
@@ -89,7 +89,7 @@ class ExportServiceTest extends OrderTestSupport {
 
     @Test
     void concurrentRequestsClaimExactlyOneUpload() throws Exception {
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         var attempts = new AtomicInteger();
         Upload upload = (id, csv) -> {
             attempts.incrementAndGet();
@@ -122,7 +122,7 @@ class ExportServiceTest extends OrderTestSupport {
             entry.writeSnapshot(original.getBytes(StandardCharsets.UTF_8));
             return null;
         });
-        orders.accept(sample("A002", 2));
+        seed(sample("A002", 2));
 
         assertTrue(exports.request("closing").created());
         assertFalse(exports.request("closing").created());
@@ -133,7 +133,7 @@ class ExportServiceTest extends OrderTestSupport {
     @ParameterizedTest
     @CsvSource({"READY, truncate", "READY, edit", "PREPARING, edit", "READY, missing", "PREPARING, missing"})
     void unverifiedSnapshotNeverReachesUpload(String state, String damage) throws Exception {
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         var job = new ExportService(orders, journal, (id, bytes) -> Upload.Outcome.NOT_STARTED).request("retry");
         var directory = journal.resolve(job.receipt());
         var file = directory.resolve("snapshot.csv");
@@ -180,11 +180,11 @@ class ExportServiceTest extends OrderTestSupport {
     @CsvSource({"true", "false"})
     void movingBothFilesCannotChangeTheReportOwner(boolean includeOrder) throws Exception {
         if (includeOrder) {
-            orders.accept(sample("A001", 1));
+            seed(sample("A001", 1));
         }
         var exports = new ExportService(orders, journal, (id, bytes) -> Upload.Outcome.NOT_STARTED);
         var from = journal.resolve(exports.request("one").receipt());
-        orders.accept(sample("A002", 2));
+        seed(sample("A002", 2));
         var to = journal.resolve(exports.request("two").receipt());
         for (var file : java.util.List.of("snapshot.csv", "snapshot.sha256")) {
             Files.write(to.resolve(file), Files.readAllBytes(from.resolve(file)));
@@ -195,9 +195,9 @@ class ExportServiceTest extends OrderTestSupport {
 
     @Test
     void newRowsCannotChangeARetryAfterFailedLogin() throws Exception {
-        orders.accept(sample("B001", 2));
-        orders.accept(sample("A001", 1));
-        new OrderRepository(orders.db(), "other").accept(sample("C001", 4));
+        seed(sample("B001", 2));
+        seed(sample("A001", 1));
+        new OrderRepository(orders.db(), "other").insertAll(java.util.List.of(sample("C001", 4)));
         var initial = new AtomicReference<byte[]>();
         var job = new ExportService(orders, journal, (id, csv) -> {
                     assertEquals(
@@ -211,7 +211,7 @@ class ExportServiceTest extends OrderTestSupport {
         assertEquals(
                 job.receipt() + "\nREADY",
                 Files.readString(journal.resolve(job.receipt()).resolve("state")));
-        orders.accept(sample("A002", 3));
+        seed(sample("A002", 3));
         var retry = new ExportService(orders, journal, (id, csv) -> {
                     assertEquals(job.receipt(), id);
                     assertArrayEquals(initial.get(), csv);
@@ -388,7 +388,7 @@ class ExportServiceTest extends OrderTestSupport {
         var exports = new ExportService(orders, journal, (id, bytes) -> Upload.Outcome.NOT_STARTED);
         var job = exports.request("once");
         Files.delete(journal.resolve(job.receipt()).resolve("snapshot.csv"));
-        orders.accept(sample("B001", 9));
+        seed(sample("B001", 9));
         assertThrows(java.io.UncheckedIOException.class, () -> exports.request("once"));
     }
 

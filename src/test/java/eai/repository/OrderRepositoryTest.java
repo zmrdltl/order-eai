@@ -8,12 +8,13 @@ import eai.parser.OrderXmlParser;
 import eai.service.order.OrderTestSupport;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class OrderRepositoryTest extends OrderTestSupport {
     @Test
     void statusLookupDistinguishesMissingAndUnknownAndRespectsApplicantKey() throws Exception {
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         var other = new OrderRepository(orders.db(), "other");
         assertNull(other.findStatus("A001"));
         assertEquals(OrderRepository.Status.PENDING, orders.findStatus("A001"));
@@ -23,26 +24,24 @@ class OrderRepositoryTest extends OrderTestSupport {
     }
 
     @Test
-    void concurrentReplayFromSeparateInstances() throws Exception {
-        var results = race(32, i -> new OrderRepository(orders.db(), "demo").accept(sample("A001", 10)));
-        assertEquals(1, results.stream().filter(r -> r.result() == CREATED).count());
-        assertEquals(31, results.stream().filter(r -> r.result() == REPLAY).count());
-        assertEquals(
-                1,
-                results.stream()
-                        .map(OrderRepository.Acceptance::receipt)
-                        .distinct()
-                        .count());
+    void concurrentInsertsUseTheSamePrimaryKeyAcrossInstances() throws Exception {
+        var input = sample("A001", 10);
+        var results = race(32, i -> insertOnce(new OrderRepository(orders.db(), "demo"), input));
+        assertEquals(1, results.stream().filter(Boolean::booleanValue).count());
         assertEquals(1, scalar(orders.db(), "SELECT COUNT(*) FROM ORDER_TB"));
+        assertEquals(REPLAY, orders.find("A001").compare(input).result());
     }
 
     @Test
     void oneWinnerAcrossConflictingPrices() throws Exception {
-        var results = race(20, i -> orders.accept(sample("B001", i + 1)));
-        assertEquals(1, results.stream().filter(r -> r.result() == CREATED).count());
-        assertEquals(19, results.stream().filter(r -> r.result() == CONFLICT).count());
-        int winner = Integer.parseInt(orders.find("B001").order().price());
-        assertEquals(CREATED, results.get(winner - 1).result());
+        var results = race(20, i -> insertOnce(orders, sample("B001", i + 1)));
+        assertEquals(1, results.stream().filter(Boolean::booleanValue).count());
+        var stored = orders.find("B001");
+        for (int i = 0; i < results.size(); i++) {
+            assertEquals(
+                    results.get(i) ? REPLAY : CONFLICT,
+                    stored.compare(sample("B001", i + 1)).result());
+        }
     }
 
     @Test
@@ -52,8 +51,7 @@ class OrderRepositoryTest extends OrderTestSupport {
                 .toList();
         orders.insertAll(rows);
         var other = new OrderRepository(orders.db(), "other");
-        other.insert(sample("A000", 42));
-        other.insert(sample("A501", 42));
+        other.insertAll(List.of(sample("A000", 42), sample("A501", 42)));
         var ids = java.util.stream.IntStream.range(0, 502)
                 .mapToObj(i -> "A%03d".formatted(i))
                 .toList();
@@ -66,7 +64,7 @@ class OrderRepositoryTest extends OrderTestSupport {
 
     @Test
     void aRolledBackWriteCannotBeSeen() throws Exception {
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         assertThrows(
                 SQLException.class,
                 () -> orders.db().transaction(c -> {
@@ -91,14 +89,16 @@ class OrderRepositoryTest extends OrderTestSupport {
                 .lines()
                 .get(0)
                 .order("A001");
-        var accepted = orders.accept(input);
+        seed(input);
+        var accepted = orders.find("A001");
         assertEquals("001200", orders.find("A001").order().price());
         var restarted = new OrderRepository(orders.db(), orders.applicantKey());
-        assertEquals(accepted.receipt(), restarted.accept(input).receipt());
+        var stored = restarted.lookup("A001");
+        assertEquals(accepted.receipt(), stored.receipt());
+        assertEquals(REPLAY, stored.compare(input).result());
         assertEquals(
                 CONFLICT,
-                restarted
-                        .accept(new OrderXmlParser()
+                stored.compare(new OrderXmlParser()
                                 .parse(document.getBytes(StandardCharsets.UTF_8), null)
                                 .lines()
                                 .get(0)
@@ -110,15 +110,15 @@ class OrderRepositoryTest extends OrderTestSupport {
     void applicantKeyUsesTheFullColumnWidth() throws Exception {
         String key = "x".repeat(100);
         var other = new OrderRepository(orders.db(), key);
-        assertEquals(CREATED, other.accept(sample("A001", 1)).result());
-        assertNotEquals(
-                other.find("A001").receipt(), orders.accept(sample("A001", 1)).receipt());
+        other.insertAll(List.of(sample("A001", 1)));
+        seed(sample("A001", 1));
+        assertNotEquals(other.find("A001").receipt(), orders.find("A001").receipt());
         assertThrows(IllegalArgumentException.class, () -> new OrderRepository(orders.db(), key + "x"));
     }
 
     @Test
     void unknownStatusCannotBeWrittenOrSynced() throws Exception {
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         assertThrows(
                 IllegalArgumentException.class,
                 () -> orders.processPending("A001", row -> OrderRepository.Status.UNKNOWN));
@@ -138,6 +138,6 @@ class OrderRepositoryTest extends OrderTestSupport {
         assertNull(row.order().price());
         assertEquals(OrderRepository.Status.UNKNOWN, row.state());
         assertEquals(1, scalar(orders.db(), "SELECT COUNT(*) FROM ORDER_TB WHERE STATUS IS NULL"));
-        assertEquals(CONFLICT, orders.accept(sample("A001", 1)).result());
+        assertEquals(CONFLICT, row.compare(sample("A001", 1)).result());
     }
 }

@@ -421,7 +421,7 @@ class OrderControllerTest extends OrderTestSupport {
             }
         });
         api = new OrderController(0, orderService, exports, lines::add);
-        orders.insert(sample("A001", 3));
+        seed(sample("A001", 3));
         var body = Files.readString(Path.of("scripts/orders.xml"));
         var reply = order(body);
         assertEquals(503, reply.statusCode());
@@ -449,7 +449,7 @@ class OrderControllerTest extends OrderTestSupport {
 
     @Test
     void reportDataProblemIsTraceable() throws Exception {
-        orders.accept(new Order("Z001", null, null, null, null, null, "9"));
+        seed(new Order("Z001", null, null, null, null, null, "9"));
         var result = post("/exports", "", "Idempotency-Key", "missing");
         assertEquals(422, result.statusCode());
         assertTrue(result.body().contains("INVALID_REPORT_ROW"));
@@ -705,7 +705,7 @@ class OrderControllerTest extends OrderTestSupport {
                 .lines()
                 .get(0)
                 .order("A000");
-        orders.insert(existing);
+        seed(existing);
         var concurrent = race(
                 12,
                 i -> post("/orders", xml, "Content-Type", "application/xml", "Idempotency-Key", "purchase-" + i % 4));
@@ -729,8 +729,8 @@ class OrderControllerTest extends OrderTestSupport {
     void changedRequestCannotAppendRowsAndNewRequestSkipsConsecutiveCollisions() throws Exception {
         assertEquals(201, order(xml).statusCode());
         var first = orders.find("A000");
-        orders.insert(sample("A001", 1));
-        orders.insert(sample("A002", 2));
+        seed(sample("A001", 1));
+        seed(sample("A002", 2));
         String extra = "<ITEM><USER_ID>demo</USER_ID><ITEM_ID>SKU43</ITEM_ID>"
                 + "<ITEM_NAME>노트</ITEM_NAME><PRICE>2000</PRICE></ITEM>";
         var requestXml = xml.replace("</orders>", extra + "</orders>");
@@ -930,7 +930,7 @@ class OrderControllerTest extends OrderTestSupport {
     void collisionAtCapacityRollsBackEveryNewOrderEvenAfterRestart(boolean sameItem) throws Exception {
         leaveNumbers(2);
         var other = sameItem ? new Order("Z999", "demo", "SKU43", "테스트", "가상 배송지", "노트", "1000") : sample("Z999", 1);
-        orders.insert(other);
+        seed(other);
         String firstItem = "<ITEM><USER_ID>demo</USER_ID><ITEM_ID>SKU43</ITEM_ID>"
                 + "<ITEM_NAME>노트</ITEM_NAME><PRICE>2000</PRICE></ITEM>";
         String body = xml.replace("</orders>", firstItem + "</orders>");
@@ -957,7 +957,7 @@ class OrderControllerTest extends OrderTestSupport {
     @Test
     void collisionReleasesUnusedReservationsAndPreservesInputIssues() throws Exception {
         leaveNumbers(4);
-        orders.insert(sample("Z998", 1));
+        seed(sample("Z998", 1));
         String item = "<ITEM><USER_ID>demo</USER_ID><ITEM_ID>SKU43</ITEM_ID>"
                 + "<ITEM_NAME>노트</ITEM_NAME><PRICE>2000</PRICE></ITEM>";
         String body = xml.replace(

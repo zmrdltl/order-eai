@@ -15,6 +15,7 @@ import eai.service.order.OrderTestSupport;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -34,20 +35,13 @@ class OracleCheck {
             var orders = new OrderRepository(stores.orders(), applicantKey);
             var shipments = new ShipmentRepository(stores.shipments());
             var input = new Order("A001", "demo", "SKU42", "테스트", "가상 배송지", "연필", "001200");
-            var races = OrderTestSupport.race(8, i -> orders.accept(input));
-            assertEquals(
-                    1,
-                    races.stream()
-                            .filter(r -> r.result() == Order.Outcome.CREATED)
-                            .count());
-            assertEquals(
-                    7,
-                    races.stream()
-                            .filter(r -> r.result() == Order.Outcome.REPLAY)
-                            .count());
+            var races = OrderTestSupport.race(8, i -> OrderTestSupport.insertOnce(orders, input));
+            assertEquals(1, races.stream().filter(Boolean::booleanValue).count());
+            var stored = orders.find("A001");
+            assertEquals(Order.Outcome.REPLAY, stored.compare(input).result());
             assertEquals(
                     Order.Outcome.CONFLICT,
-                    orders.accept(OrderTestSupport.sample("A001", 42)).result());
+                    stored.compare(OrderTestSupport.sample("A001", 42)).result());
             new ShipmentSyncJob(
                             orders,
                             (s, row) -> {
@@ -80,8 +74,7 @@ class OracleCheck {
         try (var stores = localOracle()) {
             var orders = new OrderRepository(stores.orders(), "lock_" + UUID.randomUUID());
             var shipments = new ShipmentRepository(stores.shipments());
-            orders.accept(OrderTestSupport.sample("A001", 1));
-            orders.accept(OrderTestSupport.sample("A002", 2));
+            orders.insertAll(List.of(OrderTestSupport.sample("A001", 1), OrderTestSupport.sample("A002", 2)));
             var worker = new ShipmentSyncJob(
                     orders,
                     (key, row) -> {
@@ -245,18 +238,20 @@ class OracleCheck {
             var orders = new OrderRepository(stores.orders(), key);
             var shipments = new ShipmentRepository(stores.shipments());
             var incomplete = new Order("A001", null, null, null, null, null, null);
-            assertEquals(Order.Outcome.CREATED, orders.accept(incomplete).result());
+            orders.insertAll(List.of(incomplete));
             new ShipmentSyncJob(orders, shipments::ensure, ignored -> {}).run();
             assertEquals(OrderRepository.Status.BLOCKED, orders.find("A001").state());
             assertEquals(0, shipmentCount(stores.shipments(), key));
             var shortOrder = new Order("B001", "U", "I", "이름", "가".repeat(33), "상품", "1");
-            assertEquals(Order.Outcome.CREATED, orders.accept(shortOrder).result());
+            orders.insertAll(List.of(shortOrder));
             var longOrder = new Order("B002", "U", "I", "이름", "가".repeat(34), "상품", "1");
-            var accepted = orders.accept(longOrder);
+            var failure = assertThrows(OrderRepository.InsertFailed.class, () -> orders.insertAll(List.of(longOrder)));
             // 로컬 검증 DB는 AL32UTF8, BYTE 환경이다. 한글 34자는 102바이트다.
-            assertEquals(Order.Outcome.FIELD_TOO_LONG, accepted.result());
+            assertTrue(failure.tooLong());
             assertNull(orders.find(longOrder.orderId()));
-            assertEquals(Order.Outcome.REPLAY, orders.accept(shortOrder).result());
+            assertEquals(
+                    Order.Outcome.REPLAY,
+                    orders.find("B001").compare(shortOrder).result());
         }
     }
 

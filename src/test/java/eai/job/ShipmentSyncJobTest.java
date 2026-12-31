@@ -48,7 +48,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
     @Test
     void shipmentSyncUsesCurrentAddressAndSkipsOrdersPutOnHoldAfterScan() throws Exception {
         for (String id : List.of("A001", "A002", "A003")) {
-            orders.accept(sample(id, 1));
+            seed(sample(id, 1));
         }
         new ShipmentSyncJob(
                         orders,
@@ -73,8 +73,8 @@ class ShipmentSyncJobTest extends OrderTestSupport {
 
     @Test
     void skipLockedOrderAndRevisitAfterRelease() throws Exception {
-        orders.accept(sample("A001", 1));
-        orders.accept(sample("A002", 1));
+        seed(sample("A001", 1));
+        seed(sample("A002", 1));
         var worker = new ShipmentSyncJob(orders, shipments::ensure, ignored -> {});
         orders.db().transaction(c -> {
             update(c, "UPDATE ORDER_TB SET ADDRESS='new' WHERE ORDER_ID='A001'");
@@ -90,7 +90,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
 
     @Test
     void changedAddressPreventsStaleAcknowledgement() throws Exception {
-        orders.accept(sample("A001", 10));
+        seed(sample("A001", 10));
         var stale = orders.find("A001");
         assertTrue(shipments.ensure(orders.applicantKey(), stale));
         orders.db().transaction(c -> update(c, "UPDATE ORDER_TB SET ADDRESS='changed'"));
@@ -102,9 +102,9 @@ class ShipmentSyncJobTest extends OrderTestSupport {
     @Test
     void isolatesApplicantsInBothDatabases() throws Exception {
         var other = new OrderRepository(orders.db(), "other");
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         assertNull(other.find("A001"));
-        assertEquals(CREATED, other.accept(sample("A001", 2)).result());
+        other.insertAll(List.of(sample("A001", 2)));
         for (var source : List.of(orders, other)) {
             new ShipmentSyncJob(source, shipments::ensure, s -> {}).run();
             assertEquals(OrderRepository.Status.SENT, source.find("A001").state());
@@ -114,7 +114,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
 
     @Test
     void crashAfterShipmentCommitAndBeforeOrderUpdate() throws Exception {
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         var trace = new ArrayList<String>();
         new ShipmentSyncJob(
                         orders,
@@ -133,16 +133,16 @@ class ShipmentSyncJobTest extends OrderTestSupport {
         assertTrue(trace.stream().anyMatch(s -> s.startsWith(prefix) && s.contains("반영") && s.endsWith(" SENT")));
         assertEquals(1, scalar(shipments.db(), "SELECT COUNT(*) FROM SHIPMENT_TB"));
         assertEquals(OrderRepository.Status.SENT, orders.find("A001").state());
-        assertEquals(REPLAY, orders.accept(sample("A001", 1)).result());
+        assertEquals(REPLAY, orders.find("A001").compare(sample("A001", 1)).result());
         assertEquals(OrderRepository.Status.SENT, orders.find("A001").state());
     }
 
     @Test
     void incompleteShipmentsAreHeldBeforeInsert() throws Exception {
         var audit = new ArrayList<String>();
-        orders.accept(new Order("A001", null, null, null, "street", null, "1"));
-        orders.accept(new Order("A002", null, "I1", null, " ", null, "2"));
-        orders.accept(sample("A003", 3));
+        seed(new Order("A001", null, null, null, "street", null, "1"));
+        seed(new Order("A002", null, "I1", null, " ", null, "2"));
+        seed(sample("A003", 3));
         new ShipmentSyncJob(orders, shipments::ensure, audit::add).run();
         assertEquals(OrderRepository.Status.BLOCKED, orders.find("A001").state());
         assertEquals(OrderRepository.Status.BLOCKED, orders.find("A002").state());
@@ -154,7 +154,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
 
     @Test
     void identifyTheFailedStepWithoutLoggingOrderData() throws Exception {
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         var audit = new ArrayList<String>();
         new ShipmentSyncJob(
                         orders,
@@ -182,7 +182,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
 
     @Test
     void competingShipmentJobsShareOneDestinationRecord() throws Exception {
-        orders.accept(sample("A001", 1));
+        seed(sample("A001", 1));
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
         var worker = new ShipmentSyncJob(
                 orders,
@@ -202,8 +202,8 @@ class ShipmentSyncJobTest extends OrderTestSupport {
 
     @Test
     void conflictingShipmentIsHeldAndOtherOrdersAdvance() throws Exception {
-        orders.accept(sample("A001", 1));
-        orders.accept(sample("A002", 1));
+        seed(sample("A001", 1));
+        seed(sample("A002", 1));
         shipments.ensure(orders.applicantKey(), "A001", sample("Z999", 1));
         new ShipmentSyncJob(orders, shipments::ensure, s -> {}).run();
         assertEquals(OrderRepository.Status.BLOCKED, orders.find("A001").state());
@@ -214,7 +214,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
     @Test
     void pageOfFailuresDoesNotStarveLaterOrders() throws Exception {
         for (int i = 0; i <= 100; i++) {
-            orders.accept(sample("A%03d".formatted(i), 1));
+            seed(sample("A%03d".formatted(i), 1));
         }
         var worker = new ShipmentSyncJob(
                 orders,
@@ -233,14 +233,14 @@ class ShipmentSyncJobTest extends OrderTestSupport {
     @Test
     void snapshotEndsBeforeNewHighKeysAndRevisitsEarlierOnes() throws Exception {
         for (int i = 0; i < 101; i++) {
-            orders.accept(sample("B%03d".formatted(i), 1));
+            seed(sample("B%03d".formatted(i), 1));
         }
         var worker = new ShipmentSyncJob(
                 orders,
                 (applicantKey, row) -> {
                     if (row.order().orderId().equals("B000")) {
-                        orders.accept(sample("A001", 2));
-                        orders.accept(sample("C001", 3));
+                        seed(sample("A001", 2));
+                        seed(sample("C001", 3));
                     }
                     return shipments.ensure(applicantKey, row);
                 },
@@ -257,7 +257,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
     @Test
     void connectionOutageStopsThePassAndDoesNotBlockNewOrders() throws Exception {
         for (int i = 0; i < 120; i++) {
-            orders.accept(sample("B%03d".formatted(i), 1));
+            seed(sample("B%03d".formatted(i), 1));
         }
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
         var entered = new java.util.concurrent.CountDownLatch(1);
@@ -282,7 +282,7 @@ class ShipmentSyncJobTest extends OrderTestSupport {
         thread.start();
         try {
             assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
-            assertEquals(CREATED, orders.accept(sample("C001", 1)).result());
+            seed(sample("C001", 1));
         } finally {
             release.countDown();
             thread.join(5000);

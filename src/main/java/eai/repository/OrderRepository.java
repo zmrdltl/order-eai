@@ -53,25 +53,6 @@ public record OrderRepository(Database db, String applicantKey) {
         Order.checkText(applicantKey);
     }
 
-    // 이미 배정된 번호는 재전송일 가능성이 높다. 먼저 조회해 불필요한 INSERT 실패를 피한다.
-    public Acceptance accept(Order order) throws SQLException {
-        var prior = lookup(order.orderId());
-        if (prior == null) {
-            try {
-                return insert(order);
-            } catch (SQLException failure) {
-                if (!Database.duplicate(failure)) {
-                    throw failure;
-                }
-                prior = lookup(order.orderId());
-                if (prior == null) {
-                    throw new ReplayLookupFailed(failure);
-                }
-            }
-        }
-        return prior.compare(order);
-    }
-
     public Stored lookup(String id) throws ReplayLookupFailed {
         try {
             return find(id);
@@ -144,19 +125,6 @@ public record OrderRepository(Database db, String applicantKey) {
 
         public boolean tooLong() {
             return getErrorCode() == 12899;
-        }
-    }
-
-    public Acceptance insert(Order order) throws SQLException {
-        String receipt = Receipt.of("order", applicantKey, order.orderId());
-        try {
-            insertAll(List.of(order));
-            return new Acceptance(Order.Outcome.CREATED, receipt);
-        } catch (InsertFailed failure) {
-            if (failure.tooLong()) {
-                return new Acceptance(Order.Outcome.FIELD_TOO_LONG, receipt);
-            }
-            throw failure;
         }
     }
 

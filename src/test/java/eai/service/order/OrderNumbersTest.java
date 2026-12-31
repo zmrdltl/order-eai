@@ -40,8 +40,8 @@ class OrderNumbersTest extends OrderTestSupport {
 
     @Test
     void protectsExistingRowsAndReservationsAcrossRestarts() throws Exception {
-        orders.accept(sample("A000", 1));
-        orders.accept(sample("A002", 1));
+        seed(sample("A000", 1));
+        seed(sample("A002", 1));
         try (var ids = new OrderNumbers(root, orders)) {
             var slots = ids.reserve("request", "contents", List.of("first", "second"));
             assertEquals("A001", slots.get(0).id());
@@ -66,7 +66,7 @@ class OrderNumbersTest extends OrderTestSupport {
     void releaseCannotFreeAnotherReservationOrAnExistingOrder() throws Exception {
         try (var ids = new OrderNumbers(root, orders)) {
             var original = ids.reserve("request", "contents", List.of("failed", "stored"));
-            orders.insert(sample(original.get(1).id(), 1));
+            seed(sample(original.get(1).id(), 1));
             ids.release(List.of(original.get(0)));
             ids.release(ids.reserve("request", "contents", List.of("stored")));
             assertEquals(

@@ -1,6 +1,7 @@
 package eai.service.order;
 
 import eai.model.Order;
+import eai.repository.Database;
 import eai.repository.OrderRepository;
 import eai.repository.TestDatabases;
 import java.sql.Connection;
@@ -44,6 +45,23 @@ public abstract class OrderTestSupport {
                     java.util.stream.IntStream.range(0, OrderNumbers.LIMIT - count)
                             .mapToObj(i -> "occupied-" + i)
                             .toList());
+        }
+    }
+
+    protected void seed(Order... rows) throws SQLException {
+        orders.insertAll(List.of(rows));
+    }
+
+    // 동시 삽입 시험에서 PK 충돌만 구분한다. 그 밖의 오류는 그대로 실패시킨다.
+    public static boolean insertOnce(OrderRepository target, Order row) throws SQLException {
+        try {
+            target.insertAll(List.of(row));
+            return true;
+        } catch (OrderRepository.InsertFailed failure) {
+            if (Database.duplicate(failure)) {
+                return false;
+            }
+            throw failure;
         }
     }
 

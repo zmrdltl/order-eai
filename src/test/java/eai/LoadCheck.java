@@ -202,9 +202,9 @@ class LoadCheck {
                 var target = Database.embedded(root.resolve("target"), "shipments")) {
             var orders = new OrderRepository(source, "load");
             var shipments = new ShipmentRepository(target);
-            for (int n = 0; n < 401; n++) {
-                orders.accept(OrderTestSupport.sample(id("B", n), 1));
-            }
+            orders.insertAll(java.util.stream.IntStream.range(0, 401)
+                    .mapToObj(n -> OrderTestSupport.sample(id("B", n), 1))
+                    .toList());
             var ticks = new AtomicInteger();
             var failures = new AtomicInteger();
             var worker = new ShipmentSyncJob(orders, shipments::ensure, line -> {
