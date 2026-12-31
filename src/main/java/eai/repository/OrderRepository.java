@@ -3,10 +3,15 @@ package eai.repository;
 import eai.model.Order;
 import eai.model.Receipt;
 import java.io.Serial;
+import java.sql.BatchUpdateException;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public record OrderRepository(Database db, String applicantKey) {
     public enum Status {
@@ -36,22 +41,11 @@ public record OrderRepository(Database db, String applicantKey) {
         }
     }
 
-    public record Acceptance(Order.Outcome result, String receipt, boolean numberTaken) {
-        Acceptance(Order.Outcome result, String receipt) {
-            this(result, receipt, false);
-        }
-    }
+    public record Acceptance(Order.Outcome result, String receipt) {}
 
     public record Stored(Order order, String receipt, Status state) {
         public Acceptance compare(Order incoming) {
-            if (order.equals(incoming)) {
-                return new Acceptance(Order.Outcome.REPLAY, receipt);
-            }
-            boolean differentLine = order.userId() != null
-                    && order.itemId() != null
-                    && (!order.userId().equals(incoming.userId())
-                            || !order.itemId().equals(incoming.itemId()));
-            return new Acceptance(Order.Outcome.CONFLICT, receipt, differentLine);
+            return new Acceptance(order.equals(incoming) ? Order.Outcome.REPLAY : Order.Outcome.CONFLICT, receipt);
         }
     }
 
@@ -86,32 +80,156 @@ public record OrderRepository(Database db, String applicantKey) {
         }
     }
 
+    private static final int LOOKUP_SIZE = 100;
+    private static final String FIND_ORDERS =
+            "SELECT * FROM ORDER_TB WHERE APPLICANT_KEY=? AND ORDER_ID IN (" + "?,".repeat(LOOKUP_SIZE - 1) + "?)";
+
+    // 여러 상품을 재전송해도 상품마다 연결을 새로 빌리지 않는다.
+    public Map<String, Stored> lookupAll(List<String> ids) throws ReplayLookupFailed {
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        if (ids.size() == 1) {
+            var id = ids.get(0);
+            var row = lookup(id);
+            return row == null ? Map.of() : Map.of(id, row);
+        }
+        try {
+            return db.transaction(c -> {
+                var result = new HashMap<String, Stored>();
+                try (var st = c.prepareStatement(FIND_ORDERS)) {
+                    st.setString(1, applicantKey);
+                    st.setFetchSize(LOOKUP_SIZE);
+                    for (int offset = 0; offset < ids.size(); offset += LOOKUP_SIZE) {
+                        int count = Math.min(LOOKUP_SIZE, ids.size() - offset);
+                        for (int i = 0; i < LOOKUP_SIZE; i++) {
+                            st.setString(i + 2, i < count ? ids.get(offset + i) : null);
+                        }
+                        try (var rows = st.executeQuery()) {
+                            while (rows.next()) {
+                                var stored = read(rows);
+                                result.put(stored.order().orderId(), stored);
+                            }
+                        }
+                    }
+                }
+                return result;
+            });
+        } catch (SQLException failure) {
+            throw new ReplayLookupFailed(failure);
+        }
+    }
+
+    private static final String INSERT = """
+            INSERT INTO ORDER_TB
+            (ORDER_ID, APPLICANT_KEY, USER_ID, ITEM_ID, NAME, ADDRESS, ITEM_NAME, PRICE, STATUS)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """;
+
+    // SQL 실행 실패와 커밋 결과를 알 수 없는 연결 장애를 구분한다.
+    public static final class InsertFailed extends SQLException {
+        @Serial
+        private static final long serialVersionUID = 1L;
+
+        private final int position;
+
+        InsertFailed(SQLException cause, int position) {
+            super("order insert", cause.getSQLState(), cause.getErrorCode(), cause);
+            this.position = position;
+        }
+
+        public int position() {
+            return position;
+        }
+
+        public boolean tooLong() {
+            return getErrorCode() == 12899;
+        }
+    }
+
     public Acceptance insert(Order order) throws SQLException {
         String receipt = Receipt.of("order", applicantKey, order.orderId());
         try {
-            return db.transaction(c -> {
-                try (var st = c.prepareStatement("""
-                        INSERT INTO ORDER_TB
-                        (ORDER_ID, APPLICANT_KEY, USER_ID, ITEM_ID, NAME, ADDRESS, ITEM_NAME, PRICE, STATUS)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
-                        """)) {
-                    st.setString(1, order.orderId());
-                    st.setString(2, applicantKey);
-                    st.setString(3, order.userId());
-                    st.setString(4, order.itemId());
-                    st.setString(5, order.name());
-                    st.setString(6, order.address());
-                    st.setString(7, order.itemName());
-                    st.setString(8, order.price());
-                    st.executeUpdate();
-                    return new Acceptance(Order.Outcome.CREATED, receipt);
-                }
-            });
-        } catch (SQLException failure) {
-            if (failure.getErrorCode() == 12899) {
+            insertAll(List.of(order));
+            return new Acceptance(Order.Outcome.CREATED, receipt);
+        } catch (InsertFailed failure) {
+            if (failure.tooLong()) {
                 return new Acceptance(Order.Outcome.FIELD_TOO_LONG, receipt);
             }
             throw failure;
+        }
+    }
+
+    public void insertAll(List<Order> orders) throws SQLException {
+        if (orders.isEmpty()) {
+            return;
+        }
+        db.transaction(c -> {
+            try (var st = c.prepareStatement(INSERT)) {
+                for (int i = 0; i < orders.size(); i++) {
+                    try {
+                        bind(st, orders.get(i));
+                        if (orders.size() == 1) {
+                            st.executeUpdate();
+                        } else {
+                            st.addBatch();
+                        }
+                    } catch (SQLException failure) {
+                        throw new InsertFailed(failure, i);
+                    }
+                }
+                if (orders.size() > 1) {
+                    executeBatch(st, orders.size());
+                }
+            }
+            return null;
+        });
+    }
+
+    private void bind(PreparedStatement st, Order order) throws SQLException {
+        st.setString(1, order.orderId());
+        st.setString(2, applicantKey);
+        st.setString(3, order.userId());
+        st.setString(4, order.itemId());
+        st.setString(5, order.name());
+        st.setString(6, order.address());
+        st.setString(7, order.itemName());
+        st.setString(8, order.price());
+        st.setString(9, order.address() == null ? Status.BLOCKED.name() : Status.PENDING.name());
+    }
+
+    private static void executeBatch(PreparedStatement st, int size) throws SQLException {
+        int[] counts;
+        try {
+            counts = st.executeBatch();
+        } catch (BatchUpdateException failure) {
+            // 일부 드라이버는 실패한 행 전까지만, 일부는 전체 실행 결과를 보낸다.
+            int[] updates = failure.getUpdateCounts();
+            int position = -1;
+            if (updates != null && updates.length < size) {
+                position = updates.length;
+            } else if (updates != null && updates.length == size) {
+                for (int i = 0; i < size; i++) {
+                    if (updates[i] == Statement.EXECUTE_FAILED) {
+                        if (position >= 0) {
+                            position = -1;
+                            break;
+                        }
+                        position = i;
+                    }
+                }
+            }
+            throw new InsertFailed(failure, position);
+        } catch (SQLException failure) {
+            throw new InsertFailed(failure, -1);
+        }
+        if (counts.length != size) {
+            throw new InsertFailed(new SQLException("incomplete batch"), -1);
+        }
+        for (int i = 0; i < size; i++) {
+            if (counts[i] != 1 && counts[i] != Statement.SUCCESS_NO_INFO) {
+                throw new InsertFailed(new SQLException("unexpected insert count"), i);
+            }
         }
     }
 

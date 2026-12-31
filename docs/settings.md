@@ -59,24 +59,48 @@ chmod 600 .env.local
 
 발급 응답이 있으면 `.env.local`에 `ORDER_EAI_MODE`를 지정한다. 생략하면 `./start`가 중단된다. 이때도 `./start check`로 전화번호를 입력해 복호화와 XML 형식은 확인할 수 있다. 주소는 표시하지 않는다.
 
+## Oracle에서 건수 확인하기
+
+DB 조회 권한이 있다면 Oracle 클라이언트에서 발급받은 대상의 SID 또는 서비스명을 선택한다. 발급 응답의 `ID`와 `PASSWORD`는 암호화되어 있어 그대로 로그인할 수 없다. `./start check`는 설정만 검증하며 계정 정보를 출력하지 않는다.
+
+주문 연결에서 상태별 건수를, 배송 연결에서 배송 건수를 조회한다. `:applicant_key`에는 본인의 `APPLICANT_KEY`를 바인딩한다. 결과에는 이전 요청도 포함되므로 한 파일의 처리 건수는 접수 응답과 대조한다.
+
+```sql
+SELECT STATUS, COUNT(*) AS ORDER_COUNT
+FROM ORDER_TB
+WHERE APPLICANT_KEY = :applicant_key
+GROUP BY STATUS;
+```
+
+```sql
+SELECT COUNT(*) AS SHIPMENT_COUNT
+FROM SHIPMENT_TB
+WHERE APPLICANT_KEY = :applicant_key;
+```
+
 ## 주문 오류
 
 요청 한 건을 찾을 때는 응답 헤더의 `X-Trace-Id`로 `api`와 `order` 로그를 검색한다. 상품별 저장 결과에는 주문 접수번호(`receipt`)가 남는다. 이 번호로 `shipment` 로그에서 배송 결과를 찾는다. 회계 파일은 회계 접수번호로 `export` 로그를 확인한다.
 
 `batch.rows[].itemIndex`와 `batch.issues[].index`는 해당 XML 태그를 1부터 센 순번이다.
 
-저장이나 조회를 중단하면 이후에 처리하지 못한 상품을 `batch.issues`에 `NOT_PROCESSED`로 표시한다. 이 상품은 고객 누락 건수에 포함하지 않는다. 여러 오류가 겹치면 응답의 HTTP 코드와 함께 상품별 결과를 확인한다.
+`MISSING_HEADER`는 이번 XML에서 해당 고객 ID의 `HEADER`를 찾지 못했다는 뜻이다. 상품 순번으로 `batch.rows`에서 주문번호를 찾고 상태를 조회한다. 접수 시점부터 `BLOCKED`인 주문은 배송 작업이 읽지 않는다. 배송을 재개하려면 담당자가 이름과 주소를 확인한 뒤 기존 주문을 보완하고 상태를 `PENDING`으로 바꿔야 한다. 앱이 자동으로 주소를 채우거나 보류를 해제하지 않는다. 보완 후에는 원본과 DB 내용이 달라지므로 원본 재전송 대신 기존 주문번호로 배송 상태를 조회한다.
+
+`batch.failure`는 요청 전체의 저장 오류다. DB가 실패한 행을 알려주면 `batch.rows`에 해당 순번과 원인을 표시한다. `ROLLED_BACK`은 이번 트랜잭션에서 저장이 취소된 상품이고, `NOT_PROCESSED`는 처리하지 못한 상품이다.
 
 | HTTP | 주요 오류 | 확인할 사항 |
 | --- | --- | --- |
 | 409 | `CONFLICT` | 같은 키로 다른 파일을 보냈거나 저장된 주문이 원본과 다르다. 먼저 기존 주문을 확인한다. |
-| 409 | `ORDER_NUMBERS_EXHAUSTED` | 남은 번호가 부족하다. 저장된 주문과 실패한 상품의 순번을 확인한다. |
+| 409 | `ORDER_NUMBERS_EXHAUSTED` | 신규 주문 전체에 배정할 번호가 부족해 한 건도 추가하지 않았다. |
 | 409 | `ORDER_HISTORY_MISSING` | 배정 기록에 있는 확정 주문이 DB에 없다. 주문 DB와 `local/run/numbers/`의 복구 시점을 확인한다. |
 | 503 | `ORDER_NUMBERS_UNAVAILABLE` | 먼저 `batch.rows`에서 저장된 주문을 확인한다. 번호 기록 폴더의 권한과 디스크 상태를 복구한 뒤 같은 키와 내용으로 재시도한다. |
 | 422 | `FIELD_TOO_LONG` | Oracle 컬럼의 바이트 한도를 넘었다. 입력 길이를 확인한다. |
+| 503 | `ORDER_COMMIT_UNKNOWN` | 커밋 결과가 불분명하다. `savedItems`는 확인된 수량만 표시한다. 같은 키와 원본 XML로 재시도한다. |
 | 503 | `ORDER_ACCEPT_ERROR`, `ORDER_REPLAY_LOOKUP` | 같은 키와 내용으로 재시도한다. 연결을 얻지 못하면 새 번호를 반납하고, 저장 여부가 불분명하면 번호를 유지한다. |
 
-이전 버전은 고객과 상품별로 번호를 기록했다. 이전 키와 고객·상품 조합이 겹치면 파일 전체를 대조할 수 없어 `409 CONFLICT`를 반환한다. 기존 주문을 확인한 뒤 새 구매에만 새 키를 쓴다. `local/run/numbers/`를 잃으면 DB만으로는 재전송을 구분할 수 없다.
+이전에 `HEADER`가 없는 상품을 제외하고 접수한 파일은 같은 키로 다시 보내면 `409 CONFLICT`가 발생한다. 이미 저장된 주문을 대조한 후 빠진 상품만 별도로 접수한다.
+
+초기 버전은 고객과 상품별로 번호를 기록했다. 이전 키와 고객·상품 조합이 겹치면 파일 전체를 대조할 수 없어 `409 CONFLICT`를 반환한다. 기존 주문을 확인한 뒤 새 구매에만 새 키를 쓴다. `local/run/numbers/`를 잃으면 DB만으로는 재전송을 구분할 수 없다.
 
 배송 보류 시 상품번호·주소 누락, 주문번호 형식, 기존 배송과의 불일치를 확인한다. 주문 확인(`ORDER_READ`), 배송 저장(`SHIPMENT_WRITE`), 상태 갱신(`ORDER_STATUS`) 중 DB 연결이 끊기면 다음 주기에 재시도한다.
 

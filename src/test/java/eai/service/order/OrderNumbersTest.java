@@ -125,6 +125,23 @@ class OrderNumbersTest extends OrderTestSupport {
     }
 
     @Test
+    void rollbackAfterRestartReleasesOnlyUnconfirmedNumbers() throws Exception {
+        var tokens = List.of("saved", "pending");
+        try (var ids = new OrderNumbers(root, orders)) {
+            var slots = ids.reserve("request", "contents", tokens);
+            ids.confirm(List.of(slots.get(0)));
+        }
+        try (var ids = new OrderNumbers(root, orders)) {
+            var recovered = ids.reserve("request", "contents", tokens);
+            ids.releaseRolledBack(recovered);
+            assertEquals("A000", ids.assignedId("saved"));
+            assertNull(ids.assignedId("pending"));
+            assertEquals(
+                    "A001", ids.reserve("next", "file", List.of("new")).get(0).id());
+        }
+    }
+
+    @Test
     void concurrentReservationsSurviveRestart() throws Exception {
         List<List<OrderNumbers.Slot>> writes;
         try (var ids = new OrderNumbers(root, orders)) {

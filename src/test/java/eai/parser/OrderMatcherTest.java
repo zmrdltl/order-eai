@@ -23,6 +23,7 @@ class OrderMatcherTest {
         assertEquals(
                 List.of(
                         new ParsedOrders.Line(1, "b", "p", "둘", "부산", "펜", "500"),
+                        new ParsedOrders.Line(2, "c", "p", null, null, "펜", "500"),
                         new ParsedOrders.Line(3, "a", "p", "하나", "서울", "펜", "500")),
                 result.lines());
         assertEquals(1, result.unmatchedItems());

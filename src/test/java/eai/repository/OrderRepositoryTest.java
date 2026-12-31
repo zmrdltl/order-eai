@@ -35,6 +35,25 @@ class OrderRepositoryTest extends OrderTestSupport {
     }
 
     @Test
+    void replayReadsMoreThanOnePageAndOnlyTheCurrentApplicant() throws Exception {
+        var rows = java.util.stream.IntStream.range(0, 501)
+                .mapToObj(i -> sample("A%03d".formatted(i), i))
+                .toList();
+        orders.insertAll(rows);
+        var other = new OrderRepository(orders.db(), "other");
+        other.insert(sample("A000", 42));
+        other.insert(sample("A501", 42));
+        var ids = java.util.stream.IntStream.range(0, 502)
+                .mapToObj(i -> "A%03d".formatted(i))
+                .toList();
+        var found = orders.lookupAll(ids);
+        assertEquals(501, found.size());
+        assertEquals("0", found.get("A000").order().price());
+        assertEquals("500", found.get("A500").order().price());
+        assertFalse(found.containsKey("A501"));
+    }
+
+    @Test
     void aRolledBackWriteCannotBeSeen() throws Exception {
         orders.accept(sample("A001", 1));
         assertThrows(

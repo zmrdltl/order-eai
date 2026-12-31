@@ -199,13 +199,17 @@ public final class OrderController implements AutoCloseable {
     }
 
     private static Reply orderReply(OrderResult orderResult) {
+        if (orderResult.failure() != null) {
+            int code = orderResult.failure().equals("FIELD_TOO_LONG") ? 422 : 503;
+            return new Reply(code, "INCOMPLETE", "", orderResult);
+        }
         int code = orderResult.rows().isEmpty() ? 422 : 200;
         for (var row : orderResult.rows()) {
             code = Math.max(
                     code,
                     switch (row.status()) {
                         case CREATED -> 201;
-                        case REPLAY -> 200;
+                        case REPLAY, ROLLED_BACK -> 200;
                         case CONFLICT -> 409;
                         case FIELD_TOO_LONG -> 422;
                         case ORDER_ACCEPT_ERROR, ORDER_REPLAY_LOOKUP -> 503;
@@ -222,7 +226,7 @@ public final class OrderController implements AutoCloseable {
         if (code >= 400) {
             return new Reply(code, "INCOMPLETE", "", orderResult);
         }
-        String status = orderResult.issues().isEmpty() ? "ACCEPTED" : "PARTIAL";
+        String status = orderResult.issues().isEmpty() ? "ACCEPTED" : "ACCEPTED_WITH_WARNINGS";
         return new Reply(code, status, "", orderResult);
     }
 

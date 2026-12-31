@@ -53,22 +53,24 @@ final class OrderMatcher {
         if (items.isEmpty() && headers.isEmpty()) {
             throw new IllegalArgumentException();
         }
-        var lines = new ArrayList<Line>();
+        var lines = new ArrayList<Line>(items.size());
+        int missing = 0;
         var used = new HashSet<String>();
         var issues = new ArrayList<OrderIssue>();
         for (var item : items) {
             var header = headers.get(item.userId());
             if (header == null) {
                 issues.add(new OrderIssue("MISSING_HEADER", item.index()));
-                continue;
+                missing++;
+            } else {
+                used.add(item.userId());
             }
-            used.add(item.userId());
             lines.add(new Line(
                     item.index(),
                     item.userId(),
                     item.itemId(),
-                    header.name(),
-                    header.address(),
+                    header == null ? null : header.name(),
+                    header == null ? null : header.address(),
                     item.itemName(),
                     item.price()));
         }
@@ -78,9 +80,10 @@ final class OrderMatcher {
             }
         });
         return new ParsedOrders(
-                Receipt.of("xml", "", content.toString()),
+                // 과거에 일부만 접수된 파일을 재전송해도 새 주문을 임의로 추가하지 않는다.
+                Receipt.of("xml", missing == 0 ? "" : "keep-unmatched", content.toString()),
                 lines,
-                items.size() - lines.size(),
+                missing,
                 headers.size() - used.size(),
                 issues);
     }

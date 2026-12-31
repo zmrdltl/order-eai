@@ -9,6 +9,7 @@ import eai.model.Order;
 import eai.model.Receipt;
 import eai.repository.Database;
 import eai.repository.OrderRepository;
+import eai.repository.OrderRepository.InsertFailed;
 import eai.service.order.OrderNumbers.Slot;
 import java.io.IOException;
 import java.io.Serial;
@@ -17,6 +18,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.h2.mvstore.MVStoreException;
@@ -79,7 +81,7 @@ public final class OrderService implements AutoCloseable {
             if (numbers.matches(request, input.fingerprint())) {
                 var confirmed = numbers.confirmedSlots(tokens);
                 if (confirmed.size() == tokens.size()) {
-                    progress.save(confirmed);
+                    progress.save(confirmed, true);
                     return progress.result();
                 }
             } else {
@@ -100,6 +102,7 @@ public final class OrderService implements AutoCloseable {
         private final String trace;
         private final List<Row> rows;
         private final List<OrderIssue> issues;
+        private String failure;
 
         Progress(ParsedOrders input, String trace) {
             this.input = input;
@@ -113,7 +116,7 @@ public final class OrderService implements AutoCloseable {
 
         void reserveAndSave(String request, List<String> tokens) throws RequestConflict {
             try {
-                save(numbers.reserve(request, input.fingerprint(), tokens));
+                save(numbers.reserve(request, input.fingerprint(), tokens), false);
             } catch (OrderNumbers.Exhausted full) {
                 reportExisting(tokens);
             }
@@ -139,81 +142,134 @@ public final class OrderService implements AutoCloseable {
             }
         }
 
-        void save(List<Slot> slots) {
-            for (int i = 0; i < slots.size(); i++) {
-                var line = input.lines().get(i);
-                try {
-                    if (saveLine(line, slots.get(i))) {
-                        continue;
-                    }
-                } catch (OrderNumbers.Exhausted full) {
-                    issue(EXHAUSTED, line.index());
-                }
-                // 연결이 끊긴 행은 커밋됐을 수 있다. 시도하지 않은 뒷부분만 돌려준다.
-                numbers.release(slots.subList(i + 1, slots.size()));
+        void save(List<Slot> slots, boolean confirmed) {
+            Map<String, OrderRepository.Stored> stored;
+            try {
+                var ids = slots.stream()
+                        .filter(slot -> !slot.fresh())
+                        .map(Slot::id)
+                        .toList();
+                stored = orders.lookupAll(ids);
+            } catch (OrderRepository.ReplayLookupFailed lookup) {
+                failure = Order.Outcome.ORDER_REPLAY_LOOKUP.name();
+                audit.accept("order " + trace + " " + failure + " " + Database.errorCode(lookup));
+                numbers.release(slots);
                 return;
+            }
+            var writes = new ArrayList<Integer>();
+            for (int i = 0; i < slots.size(); i++) {
+                var slot = slots.get(i);
+                var line = input.lines().get(i);
+                var existing = stored.get(slot.id());
+                if (slot.fresh() || existing == null && numbers.isPending(slot)) {
+                    writes.add(i);
+                    continue;
+                }
+                if (existing == null) {
+                    issue(MISSING_HISTORY, line.index());
+                    numbers.release(slots);
+                    return;
+                }
+                var prior = existing.compare(line.order(slot.id()));
+                recordRow(new Row(line.index(), slot.id(), prior.receipt(), prior.result()));
+                if (prior.result() == Order.Outcome.CONFLICT) {
+                    numbers.release(slots);
+                    return;
+                }
+            }
+            if (!writes.isEmpty() && !insert(slots, writes)) {
+                return;
+            }
+            // DB 커밋 뒤에만 성공을 알린다. 번호 기록에 실패해도 확정된 주문은 응답에 남긴다.
+            for (int i : writes) {
+                var slot = slots.get(i);
+                String receipt = Receipt.of("order", orders.applicantKey(), slot.id());
+                recordRow(new Row(input.lines().get(i).index(), slot.id(), receipt, Order.Outcome.CREATED));
+            }
+            if (!confirmed) {
+                numbers.confirm(slots);
             }
         }
 
-        private boolean saveLine(ParsedOrders.Line line, Slot slot) throws OrderNumbers.Exhausted {
+        private boolean insert(List<Slot> slots, List<Integer> writes) {
             while (true) {
-                var order = line.order(slot.id());
+                var ordersToInsert = writes.stream()
+                        .map(i -> input.lines().get(i).order(slots.get(i).id()))
+                        .toList();
                 try {
-                    // 확정된 번호는 원본이 사라져도 다시 INSERT하지 않는다.
-                    if (!slot.fresh() && !numbers.isPending(slot)) {
-                        var stored = orders.lookup(slot.id());
-                        if (stored == null) {
-                            issue(MISSING_HISTORY, line.index());
-                            return false;
-                        }
-                        finishLine(line.index(), slot, stored.compare(order));
-                        return true;
-                    }
-                    var saved = slot.fresh() ? orders.insert(order) : orders.accept(order);
-                    if (!saved.numberTaken()) {
-                        finishLine(line.index(), slot, saved);
-                        return true;
-                    }
-                } catch (SQLException failure) {
-                    if (!slot.fresh() || !Database.duplicate(failure)) {
-                        if (slot.fresh() && failure instanceof Database.ConnectionUnavailable) {
-                            // 연결을 얻기 전이라 SQL을 실행하지 않았다. 결과가 불명확한 실패는 예약을 유지한다.
-                            String receipt = reject(line.index(), slot, Order.Outcome.ORDER_ACCEPT_ERROR);
-                            audit.accept("order " + receipt + " CONNECTION_UNAVAILABLE " + Database.errorCode(failure));
-                        } else {
-                            recordRow(failedLine(line.index(), slot.id(), failure));
-                        }
+                    orders.insertAll(ordersToInsert);
+                    return true;
+                } catch (InsertFailed rejected) {
+                    if (rejected.getSuppressed().length != 0) {
+                        unknown(slots, writes, rejected);
                         return false;
                     }
-                }
-                try {
-                    slot = numbers.replace(slot.token());
-                } catch (MVStoreException unavailable) {
-                    issue(UNAVAILABLE, line.index());
-                    throw unavailable;
+                    if (Database.duplicate(rejected)) {
+                        try {
+                            if (replaceOccupied(slots, writes)) {
+                                continue;
+                            }
+                        } catch (OrderNumbers.Exhausted full) {
+                            numbers.release(slots);
+                            for (int i : writes) {
+                                issue(EXHAUSTED, input.lines().get(i).index());
+                            }
+                            return false;
+                        } catch (OrderRepository.ReplayLookupFailed lookup) {
+                            unknown(slots, writes, lookup);
+                            return false;
+                        }
+                    }
+                    var reason = rejected.tooLong() ? Order.Outcome.FIELD_TOO_LONG : Order.Outcome.ORDER_ACCEPT_ERROR;
+                    failure = reason.name();
+                    audit.accept("order " + trace + " ROLLED_BACK " + Database.errorCode(rejected));
+                    for (int j = 0; j < writes.size(); j++) {
+                        int i = writes.get(j);
+                        rejectedRow(i, slots.get(i), j == rejected.position() ? reason : Order.Outcome.ROLLED_BACK);
+                    }
+                    numbers.releaseRolledBack(writes.stream().map(slots::get).toList());
+                    return false;
+                } catch (Database.ConnectionUnavailable offline) {
+                    audit.accept("order " + trace + " CONNECTION_UNAVAILABLE " + Database.errorCode(offline));
+                    for (int i : writes) {
+                        rejectedRow(i, slots.get(i), Order.Outcome.ORDER_ACCEPT_ERROR);
+                    }
+                    numbers.release(slots);
+                    return false;
+                } catch (SQLException uncertain) {
+                    unknown(slots, writes, uncertain);
+                    return false;
                 }
             }
         }
 
-        private String reject(int index, Slot slot, Order.Outcome status) {
+        // JDBC 드라이버가 실패한 행을 알려주지 않아도 롤백 후 실제 점유된 번호만 바꾼다.
+        private boolean replaceOccupied(List<Slot> slots, List<Integer> writes)
+                throws OrderRepository.ReplayLookupFailed, OrderNumbers.Exhausted {
+            var ids = writes.stream().map(i -> slots.get(i).id()).toList();
+            var occupied = orders.lookupAll(ids);
+            for (int i : writes) {
+                Slot slot = slots.get(i);
+                if (occupied.containsKey(slot.id())) {
+                    slots.set(i, numbers.replace(slot.token()));
+                }
+            }
+            return !occupied.isEmpty();
+        }
+
+        private void unknown(List<Slot> slots, List<Integer> writes, SQLException cause) {
+            // 커밋 응답이 유실됐을 수 있어 같은 키로 재시도할 때까지 예약을 보존한다.
+            failure = cause instanceof OrderRepository.ReplayLookupFailed
+                    ? "ORDER_REPLAY_LOOKUP"
+                    : "ORDER_COMMIT_UNKNOWN";
+            for (int i : writes) {
+                recordRow(failedLine(input.lines().get(i).index(), slots.get(i).id(), cause));
+            }
+        }
+
+        private void rejectedRow(int i, Slot slot, Order.Outcome reason) {
             String receipt = Receipt.of("rejected", orders.applicantKey(), slot.token());
-            recordRow(new Row(index, null, receipt, status));
-            numbers.release(List.of(slot));
-            return receipt;
-        }
-
-        private void finishLine(int index, Slot slot, OrderRepository.Acceptance saved) {
-            if (saved.result() == Order.Outcome.FIELD_TOO_LONG) {
-                reject(index, slot, saved.result());
-                return;
-            }
-            try {
-                if (saved.result() == Order.Outcome.CREATED || saved.result() == Order.Outcome.REPLAY) {
-                    numbers.confirm(slot);
-                }
-            } finally {
-                recordRow(new Row(index, slot.id(), saved.receipt(), saved.result()));
-            }
+            recordRow(new Row(input.lines().get(i).index(), null, receipt, reason));
         }
 
         private void recordRow(Row row) {
@@ -251,7 +307,15 @@ public final class OrderService implements AutoCloseable {
                     }
                 }
             }
-            return new OrderResult(rows, input.unmatchedItems(), input.unusedHeaders(), issues);
+            rows.sort(java.util.Comparator.comparingInt(Row::itemIndex));
+            int saved = 0;
+            for (Row row : rows) {
+                if (row.status() == Order.Outcome.CREATED || row.status() == Order.Outcome.REPLAY) {
+                    saved++;
+                }
+            }
+            return new OrderResult(
+                    rows, input.lines().size(), saved, input.unmatchedItems(), input.unusedHeaders(), issues, failure);
         }
     }
 

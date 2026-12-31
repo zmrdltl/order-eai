@@ -104,14 +104,20 @@ final class OrderNumbers implements AutoCloseable {
         return Integer.valueOf(index(slot.id())).equals(pending.get(slot.token()));
     }
 
-    void confirm(Slot slot) {
-        if (confirmed.containsKey(slot.token())) {
-            return;
+    // DB 커밋 후 한 요청의 번호를 함께 확정한다.
+    void confirm(List<Slot> slots) {
+        boolean updated = false;
+        for (var slot : slots) {
+            if (pending.remove(slot.token(), index(slot.id()))) {
+                updated = true;
+            }
         }
-        if (pending.remove(slot.token(), index(slot.id()))) {
+        if (updated) {
             saveThrough(changed.incrementAndGet());
         }
-        confirmed.putIfAbsent(slot.token(), slot.fresh() ? new Slot(slot.token(), slot.id(), false) : slot);
+        for (var slot : slots) {
+            confirmed.putIfAbsent(slot.token(), slot.fresh() ? new Slot(slot.token(), slot.id(), false) : slot);
+        }
     }
 
     // 한 상품이라도 저장 여부가 불명확하면 요청 전체를 예약 단계에서 다시 확인한다.
@@ -193,13 +199,21 @@ final class OrderNumbers implements AutoCloseable {
         return new Slot(token, id(n), true);
     }
 
-    // DB가 명확히 거절했거나 INSERT를 시도하지 않은 새 예약만 반환한다.
     void release(List<Slot> slots) {
+        release(slots, false);
+    }
+
+    // 재시작 후의 미확정 번호는 DB에 없고 이번 INSERT도 롤백된 경우에만 돌려준다.
+    void releaseRolledBack(List<Slot> slots) {
+        release(slots, true);
+    }
+
+    private void release(List<Slot> slots, boolean rolledBack) {
         long version;
         synchronized (this) {
             boolean released = false;
             for (Slot slot : slots) {
-                if (!slot.fresh()) {
+                if (!slot.fresh() && !(rolledBack && isPending(slot))) {
                     continue;
                 }
                 int n = index(slot.id());

@@ -9,6 +9,7 @@ public record Order(
         REPLAY,
         CONFLICT,
         FIELD_TOO_LONG,
+        ROLLED_BACK,
         ORDER_ACCEPT_ERROR,
         ORDER_REPLAY_LOOKUP
     }
