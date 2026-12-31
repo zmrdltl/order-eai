@@ -17,6 +17,11 @@ final class TimedFtp extends FTPClient implements AutoCloseable {
 
     TimedFtp(Duration limit) {
         this.limit = limit;
+        setControlEncoding("UTF-8");
+        setConnectTimeout(3000);
+        setDefaultTimeout(5000);
+        setDataTimeout(Duration.ofSeconds(5));
+        setIpAddressFromPasvResponse(false);
     }
 
     @Override

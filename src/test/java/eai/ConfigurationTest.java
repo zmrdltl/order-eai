@@ -47,6 +47,7 @@ class ConfigurationTest {
         assertThrows(
                 IllegalArgumentException.class, () -> new AccessResponseParser.Settings("test", null, endpoint, null));
         assertThrows(
-                IllegalArgumentException.class, () -> Upload.ftp(endpoint, "테스트", java.time.Duration.ofSeconds(1)));
+                IllegalArgumentException.class,
+                () -> Upload.ftp(endpoint, "테스트", java.time.Duration.ofSeconds(1), ignored -> {}));
     }
 }

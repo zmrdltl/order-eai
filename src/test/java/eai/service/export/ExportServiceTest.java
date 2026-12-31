@@ -7,7 +7,9 @@ import eai.model.Receipt;
 import eai.parser.AccessResponseParser;
 import eai.repository.OrderRepository;
 import eai.service.order.OrderTestSupport;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.io.Serial;
 import java.net.InetAddress;
@@ -183,11 +185,17 @@ class ExportServiceTest extends OrderTestSupport {
         new OrderRepository(orders.db(), "other").accept(sample("C001", 4));
         var initial = new AtomicReference<byte[]>();
         var job = new ExportService(orders, journal, (id, csv) -> {
+                    assertEquals(
+                            id + "\nSENDING",
+                            Files.readString(journal.resolve(id).resolve("state")));
                     initial.set(csv);
                     return Upload.Outcome.NOT_STARTED;
                 })
                 .request("same");
         assertEquals(ExportJournal.State.READY, job.state());
+        assertEquals(
+                job.receipt() + "\nREADY",
+                Files.readString(journal.resolve(job.receipt()).resolve("state")));
         orders.accept(sample("A002", 3));
         var retry = new ExportService(orders, journal, (id, csv) -> {
                     assertEquals(job.receipt(), id);
@@ -202,6 +210,41 @@ class ExportServiceTest extends OrderTestSupport {
         assertEquals(ExportJournal.State.SENT, retry.state());
     }
 
+    @ParameterizedTest
+    @CsvSource({"0, CONNECT", "1, LOGIN", "2, LOGIN", "3, TYPE", "4, DIRECTORY"})
+    @org.junit.jupiter.api.Timeout(10)
+    void ftpSetupFailureLogsOnlyReceiptAndStage(int rejectAt, String stage) throws Exception {
+        var worker = Executors.newSingleThreadExecutor();
+        try (var control = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            control.setSoTimeout(3000);
+            var endpoint = new AccessResponseParser.Endpoint(
+                    "127.0.0.1", control.getLocalPort(), "demo", "secret", "", false, "private/");
+            var log = new AtomicReference<String>();
+            var ftp = Upload.ftp(endpoint, "테스트", Duration.ofSeconds(3), log::set);
+            String receipt = "a".repeat(64);
+            var pending = worker.submit(() -> ftp.send(receipt, new byte[0]));
+            try (var connection = control.accept()) {
+                connection.setSoTimeout(3000);
+                var commands =
+                        new BufferedReader(new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8));
+                var replies = new PrintWriter(connection.getOutputStream(), true, StandardCharsets.UTF_8);
+                String[] success = {"220 Ready", "331 Password", "230 OK", "200 OK"};
+                for (int i = 0; i < rejectAt; i++) {
+                    replies.print(success[i] + "\r\n");
+                    replies.flush();
+                    assertNotNull(commands.readLine());
+                }
+                replies.print("530 secret demo private/\r\n");
+                replies.flush();
+                assertEquals(Upload.Outcome.NOT_STARTED, pending.get(4, TimeUnit.SECONDS));
+                assertTrue(log.get().startsWith("export " + receipt + " FTP_" + stage + "_FAILED "));
+                assertFalse(log.get().matches(".*(127[.]0|secret|demo|private|테스트).*"));
+            }
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
     @Test
     @org.junit.jupiter.api.Timeout(10)
     void receiverStopsReadingDuringUpload() throws Exception {
@@ -214,7 +257,8 @@ class ExportServiceTest extends OrderTestSupport {
             data.setReceiveBufferSize(4096);
             var endpoint = new AccessResponseParser.Endpoint(
                     "127.0.0.1", control.getLocalPort(), "demo", "test", "", false, "reports/out/");
-            var ftp = Upload.ftp(endpoint, "테스트", Duration.ofSeconds(1));
+            var log = new AtomicReference<String>();
+            var ftp = Upload.ftp(endpoint, "테스트", Duration.ofSeconds(1), log::set);
             var attempts = new AtomicInteger();
             var exports = new ExportService(orders, journal, (id, csv) -> {
                 attempts.incrementAndGet();
@@ -223,8 +267,8 @@ class ExportServiceTest extends OrderTestSupport {
             var pending = worker.submit(() -> exports.request("slow"));
             try (var connection = control.accept()) {
                 connection.setSoTimeout(3000);
-                var input = connection.getInputStream();
-                var commands = new java.io.BufferedReader(new java.io.InputStreamReader(input, StandardCharsets.UTF_8));
+                var commands =
+                        new BufferedReader(new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8));
                 var replies = new PrintWriter(connection.getOutputStream(), true, StandardCharsets.UTF_8);
                 replies.print("220 Ready\r\n");
                 replies.flush();
@@ -262,6 +306,8 @@ class ExportServiceTest extends OrderTestSupport {
                                     ExportJournal.State.UNCERTAIN,
                                     exports.request("slow").state());
                             assertEquals(1, attempts.get());
+                            assertTrue(
+                                    log.get().startsWith("export " + exports.receipt("slow") + " FTP_WRITE_FAILED "));
                             return;
                         }
                     }

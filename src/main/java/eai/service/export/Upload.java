@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.function.Consumer;
 import org.apache.commons.net.ftp.FTP;
 import org.apache.commons.net.ftp.FTPReply;
 
@@ -28,7 +29,7 @@ public interface Upload {
         };
     }
 
-    static Upload ftp(AccessResponseParser.Endpoint ftp, String name, Duration limit) {
+    static Upload ftp(AccessResponseParser.Endpoint ftp, String name, Duration limit, Consumer<String> audit) {
         if (!name.matches("[가-힣]{1,40}") || !ftp.service().isEmpty()) {
             throw new IllegalArgumentException();
         }
@@ -37,55 +38,61 @@ public interface Upload {
                 throw new IllegalArgumentException();
             }
             String filename = name + "_" + receipt + "_" + UUID.randomUUID() + ".csv";
-            boolean started = false;
+            var failure = FtpFailure.CONNECT_FAILED;
             try (var client = new TimedFtp(limit)) {
-                client.setControlEncoding("UTF-8");
-                client.setConnectTimeout(3000);
-                client.setDefaultTimeout(5000);
-                client.setDataTimeout(Duration.ofSeconds(5));
-                client.setIpAddressFromPasvResponse(false);
                 client.connect(InetAddress.getByName(ftp.host()), ftp.port());
-                if (!FTPReply.isPositiveCompletion(client.getReplyCode())
-                        || !client.login(ftp.user(), ftp.password())
-                        || !client.setFileType(FTP.BINARY_FILE_TYPE)) {
-                    return Outcome.NOT_STARTED;
+                if (!FTPReply.isPositiveCompletion(client.getReplyCode())) {
+                    return failure.report(audit, receipt);
                 }
+                failure = FtpFailure.LOGIN_FAILED;
+                if (!client.login(ftp.user(), ftp.password())) {
+                    return failure.report(audit, receipt);
+                }
+                failure = FtpFailure.TYPE_FAILED;
+                if (!client.setFileType(FTP.BINARY_FILE_TYPE)) {
+                    return failure.report(audit, receipt);
+                }
+                failure = FtpFailure.DIRECTORY_FAILED;
                 if (!ftp.directory().isEmpty() && !client.changeWorkingDirectory(ftp.directory())) {
-                    return Outcome.NOT_STARTED;
+                    return failure.report(audit, receipt);
                 }
                 client.enterLocalPassiveMode();
+                failure = FtpFailure.LIST_FAILED;
                 String[] existing = client.listNames();
                 if (existing == null || !FTPReply.isPositiveCompletion(client.getReplyCode())) {
-                    return Outcome.NOT_STARTED;
+                    return failure.report(audit, receipt);
                 }
                 if (java.util.Arrays.stream(existing).anyMatch(path -> path.contains(receipt))) {
-                    return Outcome.UNCERTAIN;
+                    return FtpFailure.RECEIPT_FOUND.report(audit, receipt);
                 }
-                started = true;
+                failure = FtpFailure.STORE_FAILED;
                 // 서버가 임의로 이름을 바꾸지 않도록 매 전송에 새 파일명을 지정한다.
                 try (var stream = client.storeFileStream(filename)) {
                     if (stream == null) {
                         int code = client.getReplyCode();
                         return FTPReply.isNegativeTransient(code) || FTPReply.isNegativePermanent(code)
-                                ? Outcome.NOT_STARTED
-                                : Outcome.UNCERTAIN;
+                                ? FtpFailure.STORE_REJECTED.report(audit, receipt)
+                                : failure.report(audit, receipt);
                     }
+                    failure = FtpFailure.WRITE_FAILED;
                     stream.write(csv);
                 }
+                failure = FtpFailure.ACK_FAILED;
                 if (!client.completePendingCommand()) {
-                    return Outcome.UNCERTAIN;
+                    return failure.report(audit, receipt);
                 }
+                failure = FtpFailure.VERIFY_FAILED;
                 String[] files = client.listNames();
                 if (files == null || !FTPReply.isPositiveCompletion(client.getReplyCode())) {
-                    return Outcome.UNCERTAIN;
+                    return failure.report(audit, receipt);
                 }
                 long matches = java.util.Arrays.stream(files)
                         .map(path -> path.substring(path.lastIndexOf('/') + 1))
                         .filter(filename::equals)
                         .count();
-                return matches == 1 ? Outcome.SENT : Outcome.UNCERTAIN;
-            } catch (IOException failure) {
-                return started ? Outcome.UNCERTAIN : Outcome.NOT_STARTED;
+                return matches == 1 ? Outcome.SENT : failure.report(audit, receipt);
+            } catch (IOException ignored) {
+                return failure.report(audit, receipt);
             }
         };
     }

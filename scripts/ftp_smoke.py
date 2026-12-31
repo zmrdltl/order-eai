@@ -28,7 +28,7 @@ HOST = '127.0.0.1'
 
 
 @contextlib.contextmanager
-def start(work, options, *, check_lock=False):
+def start(work, options, *, check_lock=False, ftp_failures=()):
     command = [ROOT / 'build/install/order-eai/bin/order-eai']
     env = {k: v for k, v in os.environ.items() if not k.startswith('ORDER_EAI_')}
     jdk = ROOT / 'local/tools/jdk/Contents/Home'
@@ -72,7 +72,9 @@ def start(work, options, *, check_lock=False):
             raise
         reader.join(3)
         assert not any(value in ''.join(logs) for value in ['buyer1', '테스트', '가상 배송지', '만년필',
-                       options['ORDER_EAI_FTP_PASSWORD'], '가상담당자', 'report-1', 'report-2', '<HEADER>', '<ITEM>']), 'sensitive log content'
+                       options['ORDER_EAI_FTP_PASSWORD'], '가상담당자', 'report-1', 'report-2', 'report-3', '<HEADER>', '<ITEM>']), 'sensitive log content'
+    stages = re.findall(r' export [0-9a-f]{64} (FTP_[A-Z_]+) ', ''.join(logs))
+    assert tuple(stages) == ftp_failures, stages
 
 
 def call(port, method, path, body=None, headers=None):
@@ -103,6 +105,7 @@ def run(work, database=None):
     commands = []
     refuse_listing = threading.Event()
     refuse_store = threading.Event()
+    refuse_verification = threading.Event()
     drop_reply = threading.Event()
     lost_reply = threading.Event()
     password = secrets.token_urlsafe(24)
@@ -113,12 +116,14 @@ def run(work, database=None):
         authorizer = accounts
 
         def respond(self, resp, *args, **kwargs):
-            # The data connection's file has been closed before this final reply.
-            if resp.startswith('226 ') and commands[-1] == 'STOR' and drop_reply.is_set():
-                drop_reply.clear()
-                lost_reply.set()
-                self.close_when_done()
-                return
+            if resp.startswith('226 ') and commands[-1] == 'STOR':
+                if drop_reply.is_set():
+                    drop_reply.clear()
+                    lost_reply.set()
+                    self.close_when_done()
+                    return
+                if refuse_verification.is_set():
+                    refuse_listing.set()
             return super().respond(resp, *args, **kwargs)
 
         def process_command(self, cmd, *args, **kwargs):
@@ -155,7 +160,8 @@ def run(work, database=None):
     if database is not None:
         options.update(database)
     try:
-        with start(work, options, check_lock=True) as port:
+        stages = ('FTP_LIST_FAILED', 'FTP_STORE_REJECTED', 'FTP_ACK_FAILED', 'FTP_VERIFY_FAILED')
+        with start(work, options, check_lock=True, ftp_failures=stages) as port:
             with socket.create_connection((HOST, port), timeout=5) as client:
                 client.sendall(b'POST /orders HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/xml\r\n'
                                b'Idempotency-Key: cart-01\r\nConnection: close\r\nContent-Length: ' + str(len(DATA)).encode() + b'\r\n\r\n' + DATA)
@@ -185,6 +191,13 @@ def run(work, database=None):
             assert '새로 보냈습니다' in job['message']
             assert uncertain['receipt'] != job['receipt']
             assert commands.count('STOR') == 3
+            # 업로드 후 목록 조회가 막힌 경우도 재시작해 같은 키로 확인한다.
+            refuse_verification.set()
+            code, unverified = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-3'})
+            assert (code, unverified['status']) == (409, 'UNCERTAIN')
+            refuse_verification.clear()
+            refuse_listing.clear()
+            assert commands.count('STOR') == 4
         with start(work, options) as port:
             status, order = call(port, 'POST', '/orders', DATA, {'Content-Type': 'application/xml', 'Idempotency-Key': 'cart-01'})
             assert (status, order['status']) == (200, 'ACCEPTED_WITH_WARNINGS')
@@ -204,26 +217,27 @@ def run(work, database=None):
             assert (code, replay['status'], replay['receipt']) == (200, 'SENT', job['receipt'])
             assert '다시 보내지 않았습니다' in replay['message']
             assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-2'}) == (409, uncertain)
+            assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-3'}) == (409, unverified)
         files = list(drop.iterdir())
-        assert len(files) == 3 and (drop / 'untouched.csv').read_bytes() == b'original'
+        assert len(files) == 4 and (drop / 'untouched.csv').read_bytes() == b'original'
         uploads = {p.read_bytes() for p in files if p.name != 'untouched.csv'}
         expected = {('report_id,order_id,item_id,price\r\n' + report['receipt']
                      + ',A000,paper,2500\r\n' + report['receipt'] + ',A001,pen,16000\r\n'
                      + report['receipt'] + ',A002,paper,2500\r\n'
                      + report['receipt'] + ',A003,folder,2500\r\n').encode()
-                    for report in (job, uncertain)}
+                    for report in (job, uncertain, unverified)}
         assert uploads == expected
         assert all('가상담당자_' in p.name for p in files if p.name != 'untouched.csv')
-        assert commands.count('NLST') == 5
+        assert commands.count('NLST') == 7
         # 새 작업 경로에서 기존 보고서와 같은 접수번호가 보이면 업로드를 보류한다.
         other = work / 'restart'
         other.mkdir()
-        with start(other, options) as port:
+        with start(other, options, ftp_failures=('FTP_RECEIPT_FOUND',)) as port:
             code, duplicate = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
             assert code == 409 and duplicate['status'] == 'UNCERTAIN'
             assert duplicate['receipt'] == job['receipt']
-        assert commands.count('NLST') == 6
-        assert commands.count('STOR') == 3 and not set(commands).intersection({'STOU', 'APPE', 'DELE', 'RETR', 'RNFR', 'RNTO'})
+        assert commands.count('NLST') == 8
+        assert commands.count('STOR') == 4 and not set(commands).intersection({'STOU', 'APPE', 'DELE', 'RETR', 'RNFR', 'RNTO'})
     finally:
         stopped.set()
         thread.join(3)

@@ -35,7 +35,6 @@ public record ExportService(
             case PREPARING, READY -> {
                 byte[] data = entry.snapshot(current, () -> ReportCsv.create(orders, receipt, audit));
                 if (current == State.PREPARING) {
-                    entry.writeState(State.READY);
                     audit.accept("export " + receipt + " SNAPSHOT_READY 회계 CSV 파일을 만들었습니다.");
                 }
                 yield send(entry, receipt, data);

@@ -170,8 +170,9 @@ public final class Main {
     private static ExportService exports(OrderRepository orders, String sourceId, Endpoint ftp, Consumer<String> audit)
             throws IOException {
         String name = ftp == null ? "" : required("APPLICANT_NAME");
-        Upload upload =
-                ftp == null ? Upload.directory(ROOT.resolve("outbox")) : Upload.ftp(ftp, name, Duration.ofSeconds(15));
+        Upload upload = ftp == null
+                ? Upload.directory(ROOT.resolve("outbox"))
+                : Upload.ftp(ftp, name, Duration.ofSeconds(15), audit);
         String destination = ftp == null ? "directory" : ftp.identity() + "\0" + name;
         String environment = Receipt.of("environment", sourceId, destination);
         return new ExportService(orders, ROOT.resolve("exports"), upload, environment, audit);
