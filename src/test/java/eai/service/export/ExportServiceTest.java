@@ -51,15 +51,30 @@ class ExportServiceTest extends OrderTestSupport {
     }
 
     @Test
-    void reportKeepsLeadingZerosAndRejectsUnsafeExternalData() throws Exception {
+    void reportKeepsLeadingZerosAndRejectsControlCharacters() throws Exception {
         orders.accept(new Order("A001", null, "I1", null, null, null, "001200"));
         var exports = new ExportService(orders, journal, (id, bytes) -> {
             assertTrue(new String(bytes, StandardCharsets.UTF_8).endsWith(",A001,I1,001200\r\n"));
             return Upload.Outcome.SENT;
         });
         assertEquals(ExportJournal.State.SENT, exports.request("one").state());
-        orders.accept(new Order("B001", null, "I2", null, null, null, "=1+2"));
-        assertThrows(java.sql.SQLException.class, () -> exports.request("two"));
+        orders.accept(new Order("B001", null, "I2", null, null, null, "1\n2"));
+        assertThrows(ReportCsv.InvalidRow.class, () -> exports.request("two"));
+    }
+
+    @Test
+    void escapesFormulaPrefixesWithoutChangingSignedNumbers() throws Exception {
+        orders.accept(new Order("A001", null, "@SKU", null, null, null, "-12.50"));
+        orders.accept(new Order("A002", null, "－세트", null, null, null, "+002"));
+        orders.accept(new Order("A003", null, "-\"B\"", null, null, null, "＝1+1"));
+        var exports = new ExportService(orders, journal, (id, bytes) -> {
+            String csv = new String(bytes, StandardCharsets.UTF_8);
+            assertTrue(csv.contains(",A001,\"\t@SKU\",-12.50\r\n"));
+            assertTrue(csv.contains(",A002,\"\t－세트\",+002\r\n"));
+            assertTrue(csv.contains(",A003,\"\t-\"\"B\"\"\",\"\t＝1+1\"\r\n"));
+            return Upload.Outcome.SENT;
+        });
+        assertEquals(ExportJournal.State.SENT, exports.request("prefix").state());
     }
 
     @Test

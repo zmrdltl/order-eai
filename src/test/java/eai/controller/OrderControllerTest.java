@@ -263,7 +263,7 @@ class OrderControllerTest extends OrderTestSupport {
                 valid.replace("<orders>", "<orders extra='1'>"),
                 valid.replace("<NAME>", "<NAME>A</NAME><NAME>"),
                 valid.replace("<NAME>", "<unknown>x</unknown><NAME>"),
-                valid.replace("SKU42", "=bad"),
+                valid.replace("SKU42", "   "),
                 valid.replace("demo", "u".repeat(101)),
                 valid.replace("1200", "9".repeat(101)),
                 valid.replace("demo", ""),
@@ -284,6 +284,50 @@ class OrderControllerTest extends OrderTestSupport {
     void malformed(String payload) throws Exception {
         assertEquals(400, order(payload).statusCode());
         assertTrue(orders.pending(null, 1).isEmpty());
+    }
+
+    @Test
+    void invalidXmlIdentifiesTheFirstBadFieldWithoutEchoingInput() throws Exception {
+        String second = xml.substring(xml.indexOf("<ITEM>"), xml.indexOf("</ITEM>") + 7);
+        String repeated = xml.replace("</orders>", second + "</orders>");
+        invalidField(xml.replace("가상 배송지", ""), "HEADER 1번", "ADDRESS", "비어");
+        invalidField(xml.replace("<PRICE>1200</PRICE>", ""), "ITEM 1번", "PRICE", "없습니다");
+        invalidField(xml.replace("</ITEM>", "<PRICE>비공개</PRICE></ITEM>"), "ITEM 1번", "PRICE", "중복");
+        invalidField(
+                repeated.replace("</orders>", second.replace("연필", "비공개".repeat(34)) + "</orders>"),
+                "ITEM 3번",
+                "ITEM_NAME",
+                "100자");
+        invalidField(xml.replace("1200", "  "), "ITEM 1번", "PRICE", "비어");
+        invalidField(xml.replace("SKU42", "비공개&#10;"), "ITEM 1번", "ITEM_ID", "제어 문자");
+        invalidField(xml.replace("<PRICE>", "<비공개>값</비공개><PRICE>"), "ITEM 1번", "지원하지 않는");
+        invalidField(
+                xml.replace(
+                        "</HEADER>",
+                        "</HEADER><HEADER><USER_ID>demo</USER_ID>"
+                                + "<NAME>비공개</NAME><ADDRESS>가상 배송지</ADDRESS></HEADER>"),
+                "HEADER 2번",
+                "NAME",
+                "다릅니다");
+        assertEquals(0, scalar(orders.db(), "SELECT COUNT(*) FROM ORDER_TB"));
+        assertEquals(201, order(xml).statusCode());
+    }
+
+    private void invalidField(String body, String... details) throws Exception {
+        var reply = order(body);
+        assertEquals(400, reply.statusCode());
+        var json = com.google.gson.JsonParser.parseString(reply.body()).getAsJsonObject();
+        assertEquals("INVALID", json.get("status").getAsString());
+        String message = json.get("message").getAsString();
+        for (var detail : details) {
+            assertTrue(message.contains(detail), message);
+        }
+        String trace = reply.headers().firstValue("X-Trace-Id").orElseThrow();
+        assertTrue(lines.stream().anyMatch(line -> line.contains(trace) && line.contains(message)));
+        for (var value : List.of("비공개", "가상 배송지", "SKU42", "demo")) {
+            assertFalse(reply.body().contains(value));
+            assertFalse(lines.stream().anyMatch(line -> line.contains(value)));
+        }
     }
 
     private HttpResponse<String> postBytes(String contentType, byte[] bytes) throws Exception {
@@ -410,6 +454,22 @@ class OrderControllerTest extends OrderTestSupport {
         assertEquals(422, result.statusCode());
         assertTrue(result.body().contains("INVALID_REPORT_ROW"));
         assertTrue(result.body().contains(Receipt.of("export-test", orders.applicantKey(), "missing")));
+    }
+
+    @Test
+    void spreadsheetEscapingAppliesOnlyToTheCsv() throws Exception {
+        String input = xml.replace("SKU42", "+KIT,42").replace("1200", " =1+2");
+        assertEquals(201, order(input).statusCode());
+        assertEquals(200, order(input).statusCode());
+        var stored = orders.find("A000").order();
+        assertEquals("+KIT,42", stored.itemId());
+        assertEquals(" =1+2", stored.price());
+
+        assertEquals(201, post("/exports", "", "Idempotency-Key", "quoted").statusCode());
+        String receipt = Receipt.of("export-test", orders.applicantKey(), "quoted");
+        String csv = Files.readString(journal.resolve(receipt).resolve("snapshot.csv"));
+        assertTrue(csv.endsWith(",A000,\"\t+KIT,42\",\"\t =1+2\"\r\n"));
+        assertEquals(stored, orders.find("A000").order());
     }
 
     @Test

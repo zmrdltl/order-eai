@@ -8,9 +8,11 @@ import java.io.Serial;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 public final class ReportCsv {
     private static final String HEADER = "report_id,order_id,item_id,price\r\n";
+    private static final Pattern SIGNED_NUMBER = Pattern.compile("[+-][0-9]+(?:\\.[0-9]+)?");
 
     private ReportCsv() {}
 
@@ -27,8 +29,8 @@ public final class ReportCsv {
                 if (!Order.ID.matcher(id).matches()) {
                     throw new IllegalArgumentException();
                 }
-                Order.checkReportField(itemId);
-                Order.checkReportField(price);
+                Order.checkText(itemId);
+                Order.checkText(price);
             } catch (IllegalArgumentException unsafe) {
                 audit.accept("export " + receipt + " INVALID_ROW " + Receipt.of("order", orders.applicantKey(), id));
                 throw new InvalidRow();
@@ -40,9 +42,13 @@ public final class ReportCsv {
     }
 
     private static String field(String value) {
-        if (value.indexOf(',') < 0 && value.indexOf('"') < 0) {
+        // Excel에서 수식으로 읽힐 수 있는 셀에만 따옴표 안쪽에 탭을 붙인다.
+        String text = value.strip();
+        boolean formula = "=+-@＝＋－＠".indexOf(text.charAt(0)) >= 0
+                && !SIGNED_NUMBER.matcher(text).matches();
+        if (!formula && value.indexOf(',') < 0 && value.indexOf(';') < 0 && value.indexOf('"') < 0) {
             return value;
         }
-        return "\"" + value.replace("\"", "\"\"") + "\"";
+        return (formula ? "\"\t" : "\"") + value.replace("\"", "\"\"") + "\"";
     }
 }

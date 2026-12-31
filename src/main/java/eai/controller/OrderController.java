@@ -8,6 +8,7 @@ import eai.dto.OrderResult;
 import eai.dto.ParsedOrders;
 import eai.model.Order;
 import eai.model.Receipt;
+import eai.parser.InvalidOrderXml;
 import eai.parser.OrderXmlParser;
 import eai.repository.Database;
 import eai.service.export.ExportService;
@@ -61,7 +62,11 @@ public final class OrderController implements AutoCloseable {
         return server.getAddress().getPort();
     }
 
-    private record Reply(int code, String status, String receipt, OrderResult orderResult) {
+    private record Reply(int code, String status, String receipt, OrderResult orderResult, String detail) {
+        Reply(int code, String status, String receipt, OrderResult result) {
+            this(code, status, receipt, result, null);
+        }
+
         Reply(int code, String status, String receipt) {
             this(code, status, receipt, null);
         }
@@ -80,7 +85,9 @@ public final class OrderController implements AutoCloseable {
             String trace = UUID.randomUUID().toString();
             Reply reply = dispatch(exchange, trace);
             boolean export = "/exports".equals(exchange.getRequestURI().getRawPath());
-            String message = ResponseMessages.describe(reply.status, reply.code, reply.orderResult, export);
+            String message = reply.detail != null
+                    ? reply.detail
+                    : ResponseMessages.describe(reply.status, reply.code, reply.orderResult, export);
             audit.accept("api " + trace + " " + reply.code + " " + reply.status + " " + reply.receipt + " " + message);
             byte[] json = (JSON.toJson(new ApiResponse(reply.status, message, reply.receipt, reply.orderResult)) + "\n")
                     .getBytes(StandardCharsets.UTF_8);
@@ -164,6 +171,8 @@ public final class OrderController implements AutoCloseable {
         ParsedOrders parsed;
         try {
             parsed = xml.parse(payload, encoding);
+        } catch (InvalidOrderXml invalid) {
+            return new Reply(400, "INVALID", "", null, invalid.getMessage());
         } catch (IllegalArgumentException invalid) {
             return new Reply(400, "INVALID");
         }

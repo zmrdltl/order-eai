@@ -1,6 +1,7 @@
 package eai.parser;
 
 import eai.dto.ParsedOrders;
+import eai.model.Order;
 import java.io.IOException;
 import java.io.StringReader;
 import java.nio.ByteBuffer;
@@ -10,7 +11,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
@@ -27,8 +27,8 @@ public final class OrderXmlParser {
     private static final Pattern DECLARATION =
             Pattern.compile("^<\\?xml\\s+[^?]*?encoding\\s*=\\s*['\"]([^'\"]+)['\"]", Pattern.CASE_INSENSITIVE);
     private static final Charset KOREAN = Charset.forName("EUC-KR");
-    private static final Set<String> HEADER = Set.of("USER_ID", "NAME", "ADDRESS");
-    private static final Set<String> ITEM = Set.of("USER_ID", "ITEM_ID", "ITEM_NAME", "PRICE");
+    private static final List<String> HEADER = List.of("USER_ID", "NAME", "ADDRESS");
+    private static final List<String> ITEM = List.of("USER_ID", "ITEM_ID", "ITEM_NAME", "PRICE");
     private final DocumentBuilderFactory factory;
 
     public OrderXmlParser() throws ParserConfigurationException {
@@ -65,17 +65,19 @@ public final class OrderXmlParser {
             parser.setErrorHandler(new DefaultHandler());
             var doc = parser.parse(new InputSource(new StringReader(text)));
             Element root = doc.getDocumentElement();
+            if (doc.getXmlEncoding() != null && !charset.name().equalsIgnoreCase(doc.getXmlEncoding())) {
+                throw new InvalidOrderXml("XML 선언과 요청의 문자 인코딩이 다릅니다.");
+            }
             if (root.hasAttributes()
                     || doc.getChildNodes().getLength() != 1
-                    || (doc.getXmlEncoding() != null && !charset.name().equalsIgnoreCase(doc.getXmlEncoding()))) {
-                throw new IllegalArgumentException();
-            }
-            if (!root.getTagName().equals("orders")) {
-                throw new IllegalArgumentException();
+                    || !root.getTagName().equals("orders")) {
+                throw new InvalidOrderXml("HEADER와 ITEM을 나열하거나 orders 태그로 감싸세요.");
             }
             return readOrders(root);
+        } catch (java.nio.charset.CharacterCodingException invalid) {
+            throw new InvalidOrderXml("XML의 문자 인코딩을 확인하세요. UTF-8과 EUC-KR을 지원합니다.");
         } catch (IOException | SAXException invalid) {
-            throw new IllegalArgumentException();
+            throw new InvalidOrderXml("XML 태그의 구조를 확인하세요. DTD와 외부 엔티티는 사용할 수 없습니다.");
         }
     }
 
@@ -94,7 +96,7 @@ public final class OrderXmlParser {
         if ("EUC-KR".equalsIgnoreCase(encoding)) {
             return KOREAN;
         }
-        throw new IllegalArgumentException();
+        throw new InvalidOrderXml("XML의 문자 인코딩을 확인하세요. UTF-8과 EUC-KR을 지원합니다.");
     }
 
     private static ParsedOrders readOrders(Element root) {
@@ -102,15 +104,15 @@ public final class OrderXmlParser {
         for (var row : children(root)) {
             switch (row.getTagName()) {
                 case "HEADER" -> {
-                    var values = fields(row, HEADER);
+                    var values = fields(row, HEADER, matcher.nextHeaderIndex());
                     matcher.addHeader(values.get("USER_ID"), values.get("NAME"), values.get("ADDRESS"));
                 }
                 case "ITEM" -> {
-                    var values = fields(row, ITEM);
+                    var values = fields(row, ITEM, matcher.nextItemIndex());
                     matcher.addItem(
                             values.get("USER_ID"), values.get("ITEM_ID"), values.get("ITEM_NAME"), values.get("PRICE"));
                 }
-                default -> throw new IllegalArgumentException();
+                default -> throw new InvalidOrderXml("주문 행에는 HEADER와 ITEM만 사용할 수 있습니다.");
             }
         }
         return matcher.match();
@@ -123,28 +125,46 @@ public final class OrderXmlParser {
                 continue;
             }
             if (!(n instanceof Element e) || e.hasAttributes()) {
-                throw new IllegalArgumentException();
+                throw new InvalidOrderXml("XML 요소의 속성과 태그 밖의 텍스트는 허용하지 않습니다.");
             }
             result.add(e);
         }
         return result;
     }
 
-    private static Map<String, String> fields(Element parent, Set<String> expected) {
+    private static Map<String, String> fields(Element parent, List<String> expected, int index) {
         var values = new HashMap<String, String>();
         for (var field : children(parent)) {
             String tag = field.getTagName();
-            if (!expected.contains(tag)
-                    || field.getChildNodes().getLength() != 1
-                    || field.getFirstChild().getNodeType() != Node.TEXT_NODE
-                    || values.put(tag, field.getTextContent()) != null) {
-                throw new IllegalArgumentException();
+            if (!expected.contains(tag)) {
+                throw new InvalidOrderXml(parent.getTagName() + " " + index + "번에 지원하지 않는 필드가 있습니다.");
+            }
+            if (values.containsKey(tag)) {
+                throw fieldError(parent, index, tag, "필드가 중복됐습니다.");
+            }
+            if (field.hasChildNodes()
+                    && (field.getChildNodes().getLength() != 1
+                            || field.getFirstChild().getNodeType() != Node.TEXT_NODE)) {
+                throw fieldError(parent, index, tag, "필드에는 텍스트만 입력하세요.");
+            }
+            String value = field.getTextContent();
+            try {
+                Order.checkText(value);
+            } catch (Order.InvalidField invalid) {
+                throw fieldError(parent, index, tag, invalid.getMessage());
+            }
+            values.put(tag, value);
+        }
+        for (String tag : expected) {
+            if (!values.containsKey(tag)) {
+                throw fieldError(parent, index, tag, "필드가 없습니다.");
             }
         }
-        if (!values.keySet().equals(expected)) {
-            throw new IllegalArgumentException();
-        }
         return values;
+    }
+
+    private static InvalidOrderXml fieldError(Element row, int index, String tag, String reason) {
+        return new InvalidOrderXml(row.getTagName() + " " + index + "번의 " + tag + " " + reason);
     }
 
     private synchronized DocumentBuilder newParser() {

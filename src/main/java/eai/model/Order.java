@@ -17,22 +17,24 @@ public record Order(
     public static final int ID_CAPACITY = 26 * 1000;
     public static final Pattern ID = Pattern.compile("[A-Z][0-9]{3}");
 
-    private static final Pattern SIGNED_NUMBER = Pattern.compile("[+-][0-9]+(?:\\.[0-9]+)?");
+    public static final class InvalidField extends IllegalArgumentException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
 
-    public static void checkReportField(String value) {
-        checkText(value);
-        String text = value.strip();
-        if ("=+-@".indexOf(text.charAt(0)) >= 0 && !SIGNED_NUMBER.matcher(text).matches()) {
-            throw new IllegalArgumentException();
+        private InvalidField(String reason) {
+            super(reason);
         }
     }
 
     public static void checkText(String value) {
-        if (value == null
-                || value.isBlank()
-                || value.codePointCount(0, value.length()) > 100
-                || value.chars().anyMatch(Character::isISOControl)) {
-            throw new IllegalArgumentException();
+        if (value == null || value.isBlank()) {
+            throw new InvalidField("값이 비어 있습니다.");
+        }
+        if (value.codePointCount(0, value.length()) > 100) {
+            throw new InvalidField("값이 100자를 초과했습니다.");
+        }
+        if (value.chars().anyMatch(Character::isISOControl)) {
+            throw new InvalidField("값에 제어 문자가 있습니다.");
         }
     }
 

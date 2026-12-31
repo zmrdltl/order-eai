@@ -3,7 +3,6 @@ package eai.parser;
 import eai.dto.OrderIssue;
 import eai.dto.ParsedOrders;
 import eai.dto.ParsedOrders.Line;
-import eai.model.Order;
 import eai.model.Receipt;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -22,23 +21,26 @@ final class OrderMatcher {
     private final StringBuilder content = new StringBuilder();
     private int headerCount;
 
+    int nextHeaderIndex() {
+        return headerCount + 1;
+    }
+
+    int nextItemIndex() {
+        return items.size() + 1;
+    }
+
     void addHeader(String userId, String name, String address) {
-        Order.checkText(userId);
-        Order.checkText(name);
-        Order.checkText(address);
         var prior = headers.putIfAbsent(userId, new Header(++headerCount, name, address));
         if (prior != null && (!prior.name().equals(name) || !prior.address().equals(address))) {
-            throw new IllegalArgumentException();
+            String field = !prior.name().equals(name) ? "NAME" : "ADDRESS";
+            throw new InvalidOrderXml(
+                    "HEADER " + headerCount + "번의 " + field + " 값이 같은 고객의 HEADER " + prior.index() + "번과 다릅니다.");
         }
         append("HEADER", userId, name, address);
     }
 
     void addItem(String userId, String itemId, String itemName, String price) {
-        Order.checkText(userId);
-        Order.checkReportField(itemId);
-        Order.checkText(itemName);
-        Order.checkReportField(price);
-        items.add(new Item(items.size() + 1, userId, itemId, itemName, price));
+        items.add(new Item(nextItemIndex(), userId, itemId, itemName, price));
         append("ITEM", userId, itemId, itemName, price);
     }
 
@@ -51,7 +53,7 @@ final class OrderMatcher {
 
     ParsedOrders match() {
         if (items.isEmpty() && headers.isEmpty()) {
-            throw new IllegalArgumentException();
+            throw new InvalidOrderXml("주문 XML에 HEADER와 ITEM이 모두 없습니다.");
         }
         var lines = new ArrayList<Line>(items.size());
         int missing = 0;
