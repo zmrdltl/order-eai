@@ -131,8 +131,12 @@ def verify(baseline):
         with tempfile.TemporaryDirectory() as folder:
             ftp_smoke.run(Path(folder), settings)
         for side, container in instances.items():
-            assert query(container, f"select count(*) from EAI_OWNER.{tables[side]} where APPLICANT_KEY='{key}';") == "3"
-        print("주문과 배송을 각각 세 건씩 확인했습니다.")
+            expected = "4" if side == "ORDERS" else "3"
+            assert query(container, f"select count(*) from EAI_OWNER.{tables[side]} where APPLICANT_KEY='{key}';") == expected
+        assert query(instances["ORDERS"], f"""select count(*) from EAI_OWNER.ORDER_TB
+where APPLICANT_KEY='{key}' and ORDER_ID='A003' and STATUS='BLOCKED' and USER_ID='other'
+and NAME is null and ADDRESS is null;""") == "1"
+        print("Oracle 주문 4건, 배송 3건과 이름·주소가 없는 배송 보류 1건을 확인했습니다.")
 
 
 if __name__ == "__main__":

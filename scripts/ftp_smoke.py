@@ -21,7 +21,9 @@ from pyftpdlib.servers import FTPServer
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = (ROOT / 'scripts/orders.xml').read_bytes()
 PAPER = next(line for line in SAMPLE.splitlines() if b'<ITEM_ID>paper</ITEM_ID>' in line)
-DATA = SAMPLE.replace(b'</orders>', PAPER + b'</orders>')
+HELD = PAPER.replace(b'buyer1', b'other').replace(b'paper', b'folder')
+DATA = SAMPLE.replace(b'</orders>', PAPER + HELD + b'</orders>')
+STATES = {'A000': 'SENT', 'A001': 'SENT', 'A002': 'SENT', 'A003': 'BLOCKED'}
 HOST = '127.0.0.1'
 
 
@@ -158,7 +160,7 @@ def run(work, database=None):
                                b'Idempotency-Key: cart-01\r\nConnection: close\r\nContent-Length: ' + str(len(DATA)).encode() + b'\r\n\r\n' + DATA)
                 client.shutdown(socket.SHUT_WR)
                 # 첫 응답을 읽지 않고 별도 요청으로 저장 결과를 확인한다.
-                receipts = {n: await_state(port, n, 'SENT') for n in ('A000', 'A001', 'A002')}
+                receipts = {n: await_state(port, n, state) for n, state in STATES.items()}
             # 전송 전 목록 조회가 막히면 업로드를 보류한다. 같은 키로 다시 요청하면 한 번만 보낸다.
             refuse_listing.set()
             code, waiting = call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'})
@@ -181,15 +183,17 @@ def run(work, database=None):
             assert commands.count('STOR') == 3
         with start(work, options) as port:
             status, order = call(port, 'POST', '/orders', DATA, {'Content-Type': 'application/xml', 'Idempotency-Key': 'cart-01'})
-            assert (status, order['status']) == (200, 'ACCEPTED')
+            assert (status, order['status']) == (200, 'ACCEPTED_WITH_WARNINGS')
+            assert order['batch']['savedItems'] == order['batch']['totalItems'] == 4
+            assert order['batch']['issues'] == [{'code': 'MISSING_HEADER', 'index': 4}]
             rows = order['batch']['rows']
-            assert len(rows) == 3 and all(row['status'] == 'REPLAY' for row in rows)
-            assert [(row['itemIndex'], row['orderId']) for row in rows] == [(1, 'A000'), (2, 'A001'), (3, 'A002')]
+            assert len(rows) == 4 and all(row['status'] == 'REPLAY' for row in rows)
+            assert [(row['itemIndex'], row['orderId']) for row in rows] == list(enumerate(STATES, 1))
             assert {row['orderId']: row['receipt'] for row in rows} == receipts
             code, conflict = call(port, 'POST', '/orders', SAMPLE,
                                   {'Content-Type': 'application/xml', 'Idempotency-Key': 'cart-01'})
             assert (code, conflict['status']) == (409, 'CONFLICT')
-            assert all(await_state(port, n, 'SENT') == receipt for n, receipt in receipts.items())
+            assert all(await_state(port, n, STATES[n]) == receipt for n, receipt in receipts.items())
             assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-1'}) == (200, job)
             assert call(port, 'POST', '/exports', headers={'Idempotency-Key': 'report-2'}) == (409, uncertain)
         files = list(drop.iterdir())
@@ -197,7 +201,8 @@ def run(work, database=None):
         uploads = {p.read_bytes() for p in files if p.name != 'untouched.csv'}
         expected = {('report_id,order_id,item_id,price\r\n' + report['receipt']
                      + ',A000,paper,2500\r\n' + report['receipt'] + ',A001,pen,16000\r\n'
-                     + report['receipt'] + ',A002,paper,2500\r\n').encode()
+                     + report['receipt'] + ',A002,paper,2500\r\n'
+                     + report['receipt'] + ',A003,folder,2500\r\n').encode()
                     for report in (job, uncertain)}
         assert uploads == expected
         assert all('가상담당자_' in p.name for p in files if p.name != 'untouched.csv')
@@ -215,7 +220,7 @@ def run(work, database=None):
         stopped.set()
         thread.join(3)
         assert not thread.is_alive() and not failures, 'FTP fixture did not stop cleanly'
-    print('PASS: 동일 상품 반복, 요청 재전송과 충돌, 배송 상태, 중복 실행 차단, FTP 거절과 응답 유실, CSV 내용과 파일명, 처리 로그')
+    print('PASS: 주문 4건, 배송 3건, 배송 보류 1건, CSV 4행, 요청 재전송과 충돌, 중복 실행 차단, FTP 거절과 응답 유실, CSV 내용과 파일명, 처리 로그')
 
 
 if __name__ == '__main__':

@@ -150,6 +150,92 @@ class OracleCheck {
     }
 
     @Test
+    void missingHeadersHoldOnlyShipmentsAndKeepAllAccountingRows(@TempDir Path root) throws Exception {
+        try (var stores = localOracle()) {
+            var key = "held_" + UUID.randomUUID();
+            var orders = new OrderRepository(stores.orders(), key);
+            var shipments = new ShipmentRepository(stores.shipments());
+            String xml = OrderTestSupport.XML;
+            String item = xml.substring(xml.indexOf("<ITEM>"), xml.indexOf("</ITEM>") + 7);
+            // 같은 상품을 반복 주문하고, 열 건마다 한 건은 이 파일에 없는 고객 ID를 쓴다.
+            String body = xml.replace(item, (item.repeat(9) + item.replace("demo", "other")).repeat(7));
+            var input = new OrderXmlParser().parse(body.getBytes(StandardCharsets.UTF_8), null);
+            try (var service = new OrderService(orders, root, ignored -> {})) {
+                var result = service.accept(input, "document", "trace");
+                assertEquals(70, result.totalItems());
+                assertEquals(70, result.savedItems());
+                assertEquals(7, result.unmatchedItems());
+                assertEquals(
+                        70,
+                        result.rows().stream()
+                                .map(row -> row.orderId())
+                                .distinct()
+                                .count());
+                assertEquals(63, orders.pending(null, 100).size());
+            }
+            new ShipmentSyncJob(orders, shipments::ensure, ignored -> {}).run();
+            assertEquals(63, shipmentCount(stores.shipments(), key));
+            for (int n = 9; n < 70; n += 10) {
+                var held = orders.find("A%03d".formatted(n));
+                assertEquals(OrderRepository.Status.BLOCKED, held.state());
+                assertEquals("other", held.order().userId());
+                assertNull(held.order().name());
+                assertNull(held.order().address());
+            }
+            try (var service = new OrderService(orders, root, ignored -> {})) {
+                var replay = service.accept(input, "document", "trace");
+                assertEquals(70, replay.savedItems());
+                assertTrue(replay.rows().stream().allMatch(row -> row.status() == Order.Outcome.REPLAY));
+            }
+            var exports = new ExportService(orders, root.resolve("csv"), (id, data) -> {
+                var csv = new String(data, StandardCharsets.UTF_8);
+                assertEquals(70, csv.lines().skip(1).count());
+                assertTrue(csv.contains(id + ",A069,SKU42,1200"));
+                return Upload.Outcome.SENT;
+            });
+            assertTrue(exports.request("report").created());
+        }
+    }
+
+    @Test
+    void byteOverflowInTheLastItemRollsBackTheEntireFile(@TempDir Path root) throws Exception {
+        try (var stores = localOracle()) {
+            var key = "atomic_" + UUID.randomUUID();
+            var orders = new OrderRepository(stores.orders(), key);
+            var shipments = new ShipmentRepository(stores.shipments());
+            var parser = new OrderXmlParser();
+            String xml = OrderTestSupport.XML;
+            String item = xml.substring(xml.indexOf("<ITEM>"), xml.indexOf("</ITEM>") + 7);
+            String body = xml.replace(item, item + item.replace("demo", "other") + item.replace("연필", "가".repeat(34)));
+            var input = parser.parse(body.getBytes(StandardCharsets.UTF_8), null);
+            try (var service = new OrderService(orders, root, ignored -> {})) {
+                var result = service.accept(input, "overflow", "trace");
+                assertEquals("FIELD_TOO_LONG", result.failure());
+                assertEquals(0, result.savedItems());
+                assertEquals(3, result.totalItems());
+                assertTrue(result.rows().stream().noneMatch(row -> row.status() == Order.Outcome.CREATED));
+            }
+            new ShipmentSyncJob(orders, shipments::ensure, ignored -> {}).run();
+            assertEquals(0, shipmentCount(stores.shipments(), key));
+            for (String id : java.util.List.of("A000", "A001", "A002")) {
+                assertNull(orders.find(id));
+            }
+            try (var service = new OrderService(orders, root, ignored -> {})) {
+                var corrected = parser.parse(
+                        body.replace("가".repeat(34), "가".repeat(33)).getBytes(StandardCharsets.UTF_8), null);
+                var saved = service.accept(corrected, "fixed", "trace");
+                assertEquals(3, saved.savedItems());
+                assertEquals("A000", saved.rows().get(0).orderId());
+                assertTrue(service.accept(corrected, "fixed", "trace").rows().stream()
+                        .allMatch(row -> row.status() == Order.Outcome.REPLAY));
+            }
+            new ShipmentSyncJob(orders, shipments::ensure, ignored -> {}).run();
+            assertEquals(2, shipmentCount(stores.shipments(), key));
+            assertEquals(OrderRepository.Status.BLOCKED, orders.find("A001").state());
+        }
+    }
+
+    @Test
     void byteLimitAndIncompleteOrder() throws Exception {
         assertEquals("disposable", System.getenv("ORDER_EAI_ORACLE_CHECK"));
         try (var stores = localOracle()) {
