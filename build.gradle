@@ -80,6 +80,16 @@ test {
     include '**/*Test.class'
 }
 
+tasks.register('loadTest', Test) {
+    group = 'verification'
+    description = 'H2에서 주문과 배송 부하를 측정한다.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    filter { includeTestsMatching 'eai.LoadCheck' }
+    testLogging.showStandardStreams = true
+    mustRunAfter 'build'
+}
+
 tasks.register('startTest', Exec) {
     group = 'verification'
     commandLine 'python3', '-B', '-S', 'scripts/test_start.py'
