@@ -1,0 +1,96 @@
+# 실행 설정과 오류 확인
+
+## 설정을 마친 PC
+
+`issued` 모드에서 `./start`를 실행하면 대기 주문을 바로 처리한다. `./start check`는 DB와 FTP에 접속하지 않고 접속 정보와 주문 XML을 검사한다. `issued`에서는 두 명령 모두 주소 세 곳을 설정값과 대조한다. 하나라도 빠지거나 다르면 중단한다.
+
+| 경로 | 용도 |
+| --- | --- |
+| `.env.local` | 실행 모드, 포트, 배송 주기, 접속 주소를 직접 지정하는 파일 |
+| `local/access-response.json` | DB·FTP 접속 정보와 주문 XML이 든 발급 응답 원본 |
+| `local/run/` | 앱이 주문번호 배정 기록과 회계 파일, 전송 이력을 저장하는 폴더 |
+
+`.env.local`과 `local/`은 모두 [Git에서 제외한다](../.gitignore). 소스만 공유하려면 `git archive --format=zip -o order-eai.zip HEAD`를 쓴다.
+
+## Postman으로 확인하기
+
+`BASE_URL`에 **이 PC에서 실행한 Java 앱의 주소**를 넣는다. `ECONNREFUSED`가 뜨면 앱이 실행 중인지, 포트가 터미널의 `Listening on` 뒤에 나온 값과 같은지 확인한다.
+
+1. **주문 접수** — `POST {{BASE_URL}}/orders`의 **Body → binary**에서 `local/order-eai-issued.xml`을 선택한다. `Content-Type`은 `application/xml; charset=EUC-KR`로 지정한다.
+2. **배송 확인** — 접수 응답의 주문번호로 `GET {{BASE_URL}}/orders/{orderId}`를 호출한다. `SENT`는 조회한 주문 한 건의 결과다.
+3. **회계 파일 전송** — `POST {{BASE_URL}}/exports`를 본문 없이 보낸다. [응답 코드](#회계-파일-전송)로 새 파일을 보냈는지 확인한다.
+
+두 POST 요청에 각각 [요청 키](../README.md#api)를 넣는다. XML은 `issued` 모드에서 `SAMPLE_DATA`로 만들고 정상 종료할 때 삭제한다. 파일을 찾지 못하면 앱 실행 후 다시 선택한다.
+
+## 처음 설정할 때
+
+빌드와 실행에는 JDK 17 정식 버전 17.0.21.1 이상이 필요하다. `JAVA_HOME`에 설치 경로를 지정한다. [Corretto 17.0.21.1.2](https://github.com/corretto/corretto-17/releases/tag/17.0.21.1.2)로 검증했다. `local/tools/jdk/Contents/Home`에 JDK가 있으면 이 버전을 우선 사용한다.
+
+포트를 고정하거나 외부 서버에 연결하려면 [예시 파일](../.env.example)을 복사한다. 기존 파일은 덮어쓰지 않는다.
+
+```sh
+cp -n .env.example .env.local
+chmod 600 .env.local
+```
+
+한 줄에 `이름=값` 하나씩 적는다. 따옴표와 `export`는 쓰지 않는다.
+
+| 변수 | 설정 |
+| --- | --- |
+| `ORDER_EAI_MODE` | `embedded`는 내장 DB, `issued`는 외부 Oracle과 FTP |
+| `ORDER_EAI_PORT` | 예시 파일은 18080. 생략하거나 0으로 두면 빈 포트를 고른다. |
+| `ORDER_EAI_PERIOD` | 배송 작업이 끝난 뒤 기다릴 시간. 기본 2초, 최소 1초 |
+
+### 외부 Oracle과 FTP
+
+발급 응답 원본을 `local/access-response.json`에 저장한다. `.env.local`에는 `ORDER_EAI_MODE=issued`와 접속을 허용할 주소 세 곳을 적는다. 앱이 복호화한 주소와 일치해야 연결한다. 계정과 비밀번호는 옮겨 적지 않는다. 앱은 시작할 때 읽은 응답 하나에서 접속 정보와 주문 XML을 가져온다. 응답을 교체했으면 앱을 다시 시작한다.
+
+| 변수 | 값 |
+| --- | --- |
+| `ORDER_EAI_ORDERS_TARGET` | 주문 DB의 `호스트:포트:SID` 또는 `호스트:포트/서비스명` |
+| `ORDER_EAI_SHIPPING_TARGET` | 배송 DB 주소. 주문 DB와 같은 형식 |
+| `ORDER_EAI_FTP_TARGET` | FTP 서버의 `호스트:포트` |
+| `ORDER_EAI_APPLICANT_NAME` | FTP 파일명에 쓸 한글 이름 |
+| `ORDER_EAI_APPLICANT_PHONE` | 발급 때 쓴 전화번호. 하이픈도 그대로 적는다. |
+
+`./start`는 이름과 전화번호 중 빠진 값만 묻는다. 터미널에 입력한 값은 저장하지 않는다. `.env.local`에 적은 값은 평문으로 남으므로 공유하지 않는다. FTP는 평문으로 전송하므로 허용된 네트워크에서만 사용한다.
+
+발급 응답이 있으면 `.env.local`에 `ORDER_EAI_MODE`를 지정한다. 생략하면 `./start`가 중단된다. 이때도 `./start check`로 전화번호를 입력해 복호화와 XML 형식은 확인할 수 있다. 주소는 표시하지 않는다.
+
+## 주문 오류
+
+요청 한 건을 찾을 때는 응답 헤더의 `X-Trace-Id`로 `api`와 `order` 로그를 검색한다. 상품별 저장 결과에는 주문 접수번호(`receipt`)가 남는다. 이 번호로 `shipment` 로그에서 배송 결과를 찾는다. 회계 파일은 회계 접수번호로 `export` 로그를 확인한다.
+
+`batch.rows[].itemIndex`와 `batch.issues[].index`는 해당 XML 태그를 1부터 센 순번이다.
+
+저장이나 조회를 중단하면 이후에 처리하지 못한 상품을 `batch.issues`에 `NOT_PROCESSED`로 표시한다. 이 상품은 고객 누락 건수에 포함하지 않는다. 여러 오류가 겹치면 응답의 HTTP 코드와 함께 상품별 결과를 확인한다.
+
+| HTTP | 주요 오류 | 확인할 사항 |
+| --- | --- | --- |
+| 409 | `CONFLICT` | 같은 고객·상품의 기존 주문과 내용이 다르다. |
+| 409 | `ORDER_NUMBERS_EXHAUSTED` | 남은 번호가 부족하다. 저장된 주문과 실패한 상품의 순번을 확인한다. |
+| 409 | `ORDER_HISTORY_MISSING` | 확정한 주문이 DB에 없거나 기존 주문의 배정 기록이 없다. 주문 DB와 `local/run/numbers/`의 복구 시점을 확인한다. |
+| 503 | `ORDER_NUMBERS_UNAVAILABLE` | 먼저 `batch.rows`에서 저장된 주문을 확인한다. 번호 기록 폴더의 권한과 디스크 상태를 복구한 뒤 같은 키와 내용으로 재시도한다. |
+| 422 | `FIELD_TOO_LONG` | Oracle 컬럼의 바이트 한도를 넘었다. 입력 길이를 확인한다. |
+| 503 | `ORDER_ACCEPT_ERROR`, `ORDER_REPLAY_LOOKUP` | 같은 키와 내용으로 재시도한다. 연결을 얻지 못하면 새 번호를 반납하고, 저장 여부가 불분명하면 번호를 유지한다. |
+
+배송 보류 시 상품번호·주소 누락, 주문번호 형식, 기존 배송과의 불일치를 확인한다. 주문 확인(`ORDER_READ`), 배송 저장(`SHIPMENT_WRITE`), 상태 갱신(`ORDER_STATUS`) 중 DB 연결이 끊기면 다음 주기에 재시도한다.
+
+## 회계 파일 전송
+
+| 응답 | 의미와 조치 |
+| --- | --- |
+| `201 SENT` | 새 파일을 보냈다. |
+| `200 SENT` | 이전 전송 결과를 반환했다. 새 파일은 생기지 않는다. |
+| `503 READY`, `503 EXPORT_BUSY` | FTP가 업로드 전에 거절했거나 전송 준비에 실패했다. `EXPORT_BUSY`는 회계 요청 두 건을 처리 중이라는 뜻이다. 같은 키로 재시도한다. |
+| `202 SENDING`, `409 UNCERTAIN` | 접수번호로 FTP 목록과 `local/run/exports/`의 전송 기록을 대조한다. |
+| `503 JOURNAL_UNAVAILABLE` | 전송 기록을 읽거나 저장할 수 없거나 CSV 검증에 실패했다. 기록을 지우지 말고 권한과 파일 상태를 확인한다. |
+| `503 REPORT_QUERY_FAILED` | 주문 조회에 실패했다. 주문 DB 연결을 확인한 뒤 같은 키로 재시도한다. |
+| `422 INVALID_REPORT_ROW` | `INVALID_ROW` 로그의 주문 접수번호로 주문번호·상품번호·가격을 확인한다. |
+
+재시도할 때는 접수번호와 `snapshot.csv`로 계산한 값이 `snapshot.sha256`과 일치해야 한다. 파일이 손상됐거나 다른 요청의 파일이 섞이면 전송을 멈춘다.
+
+- 구버전 파일은 기존 검증값과 각 행의 접수번호를 확인한다. 처음부터 검증값이 없었거나 빈 목록이라 접수번호가 없으면 현재 조회 결과와 파일 내용이 완전히 같을 때만 복구한다.
+- 검증에 실패하면 해당 요청의 원본 기록을 복구한 뒤 같은 키로 재시도한다. 원본이 없으면 전송 이력과 FTP 목록을 대조한다. 기록을 지우거나 검증값을 직접 만들지 않는다.
+
+같은 주문 DB와 `APPLICANT_KEY`로는 앱을 하나만 실행한다. 서버를 옮길 때는 앱을 종료하고 `local/run/`도 함께 옮긴다. 기록을 삭제하거나 접속 대상·계정·파일명에 쓰는 이름을 바꾸면 같은 키로도 파일이 다시 전송될 수 있다.

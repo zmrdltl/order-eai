@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""AGENTS.md의 분류표 하나로 브랜치명과 전체 커밋 이력을 검사한다."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def taxonomy():
+    groups = {"유형": {}, "영역": {}}
+    for row in (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines():
+        if not row.startswith(("| 유형 |", "| 영역 |")):
+            continue
+        kind, code, label, _ = (part.strip() for part in row.strip("|").split("|"))
+        if not re.fullmatch(r"[a-z]+", code) or not re.fullmatch("[가-힣A-Z]+", label):
+            sys.exit("잘못된 분류 코드 또는 이름")
+        if code in groups[kind] or label in groups[kind].values():
+            sys.exit("중복된 분류 코드 또는 이름")
+        groups[kind][code] = label
+    if not all(groups.values()):
+        sys.exit("AGENTS.md에 분류표가 필요합니다.")
+    return groups["유형"], groups["영역"]
+
+
+def check_branch(branch, types, scopes):
+    if branch == "main":
+        return
+    parts = branch.split("-", 2)
+    if (len(parts) != 3 or parts[0] not in types or parts[1] not in scopes
+            or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", parts[2])):
+        sys.exit("브랜치가 유형-영역-주제 규칙과 다릅니다.")
+
+
+def check_message(commit, message, types, scopes):
+    title, _, body = message.strip().partition("\n\n")
+    match = re.fullmatch(r"([가-힣A-Z]+)\(([가-힣A-Z]+)\): (\S.*)", title)
+    if (not match or match[1] not in types.values() or match[2] not in scopes.values()
+            or not re.search("[가-힣]", match[3])
+            or re.search(r"\b(wip|fixup|squash)\b|임시 저장", title, re.IGNORECASE)):
+        sys.exit(f"{commit[:10]} 제목의 분류와 한국어 요약을 확인하세요.")
+    paragraphs = re.split(r"\n(?:[ \t]*\n)+", body.strip())
+    if len(paragraphs) != 2 or not all(re.search("[가-힣]", part) for part in paragraphs):
+        sys.exit(f"{commit[:10]} 변경 이유와 방법, 검증 결과를 한국어 두 문단으로 작성하세요.")
+
+
+def check_history():
+    types, scopes = taxonomy()
+    branch = git("branch", "--show-current")
+    if branch:
+        check_branch(branch, types, scopes)
+    if git("rev-parse", "--is-shallow-repository") == "true":
+        sys.exit("전체 커밋 이력을 가져온 뒤 실행하세요.")
+    # 메시지의 줄바꿈과 본문 구분을 유지하면서 전체 이력을 한 번에 읽는다.
+    fields = git("log", "--reverse", "-z", "--format=%H%x00%P%x00%B", "HEAD").rstrip("\0").split("\0")
+    previous = ""
+    for index in range(0, len(fields), 3):
+        commit, parents, message = fields[index:index + 3]
+        if parents != previous:
+            sys.exit(f"{commit[:10]} 선형 이력이 아닙니다.")
+        check_message(commit, message, types, scopes)
+        previous = commit
+    print(f"{branch or 'HEAD'} 이력 검사 통과 · 커밋 {len(fields) // 3}개")
+
+
+if __name__ == "__main__":
+    check_history()
