@@ -33,6 +33,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class OrderControllerTest extends OrderTestSupport {
     static final HttpClient CLIENT =
@@ -80,7 +81,11 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     HttpResponse<String> order(String payload) throws Exception {
-        return post("/orders", payload, "Content-Type", "application/xml; charset=UTF-8", "Idempotency-Key", "cart-01");
+        return order(payload, "cart-01");
+    }
+
+    private HttpResponse<String> order(String payload, String key) throws Exception {
+        return post("/orders", payload, "Content-Type", "application/xml; charset=UTF-8", "Idempotency-Key", key);
     }
 
     @Test
@@ -90,7 +95,7 @@ class OrderControllerTest extends OrderTestSupport {
         var exports = new ExportService(orders, journal, (id, bytes) -> fail());
         api = new OrderController(0, orderService, exports, lines::add);
         assertEquals(200, order(xml).statusCode());
-        assertEquals(201, order(xml.replace("SKU42", "new")).statusCode());
+        assertEquals(201, order(xml.replace("SKU42", "new"), "new").statusCode());
         assertEquals(2, orders.pending(null, 10).size());
     }
 
@@ -149,11 +154,24 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @Test
-    void requiresOneKeyBeforeAcceptingAnyOrder() throws Exception {
-        var missing = post("/orders", xml, "Content-Type", "application/xml");
-        assertEquals(400, missing.statusCode());
-        assertTrue(missing.body().contains("MISSING_IDEMPOTENCY_KEY"));
-        for (String key : new String[] {"", "a b", "a".repeat(65)}) {
+    void missingKeyCreatesANewRequestAndReturnsItsKey() throws Exception {
+        var first = post("/orders", xml, "Content-Type", "application/xml");
+        var second = post("/orders", xml, "Content-Type", "application/xml");
+        assertEquals(201, first.statusCode());
+        assertEquals(201, second.statusCode());
+        var key = first.headers().firstValue("Idempotency-Key").orElseThrow();
+        assertNotEquals(key, second.headers().firstValue("Idempotency-Key").orElseThrow());
+        assertEquals(first.body().replace("CREATED", "REPLAY"), order(xml, key).body());
+        assertEquals(2, orders.pending(null, 3).size());
+        var exported = post("/exports", "");
+        assertEquals(201, exported.statusCode());
+        String report = exported.headers().firstValue("Idempotency-Key").orElseThrow();
+        assertEquals(200, post("/exports", "", "Idempotency-Key", report).statusCode());
+    }
+
+    @Test
+    void rejectsInvalidOrMultipleKeysBeforeAcceptingAnyOrder() throws Exception {
+        for (String key : new String[] {"", "a b", "a".repeat(256)}) {
             var reply = post("/orders", xml, "Content-Type", "application/xml", "Idempotency-Key", key);
             assertEquals(400, reply.statusCode());
             assertTrue(reply.body().contains("INVALID_IDEMPOTENCY_KEY"));
@@ -176,6 +194,18 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @Test
+    void acceptsXmlCommentsAndCdataBeyondTheOldSizeLimit() throws Exception {
+        String body = xml.replace("<orders>", "<orders><!--" + "x".repeat(17000) + "-->")
+                .replace("연필", "<![CDATA[연필]]>");
+        assertEquals(
+                201,
+                post("/orders", body, "Content-Type", "text/xml", "Idempotency-Key", "cart-01")
+                        .statusCode());
+        assertEquals(200, order(xml).statusCode());
+        assertEquals("연필", orders.find("A000").order().itemName());
+    }
+
+    @Test
     void boundsAndRouting() throws Exception {
         assertEquals(415, post("/orders", xml).statusCode());
         assertEquals(
@@ -189,7 +219,7 @@ class OrderControllerTest extends OrderTestSupport {
                                 "application/xml; charset=euc-kr")
                         .statusCode());
         assertEquals(413, order(" ".repeat(OrderXmlParser.LIMIT + 1)).statusCode());
-        assertEquals(400, post("/exports", "").statusCode());
+        assertEquals(400, post("/exports", "body").statusCode());
         assertEquals(400, post("/exports", "body", "Idempotency-Key", "one").statusCode());
         assertEquals(404, post("/ordersXYZ", xml).statusCode());
         assertEquals(400, post("/orders", xml, "Origin", "null").statusCode());
@@ -205,10 +235,7 @@ class OrderControllerTest extends OrderTestSupport {
                 valid.replace("<NAME>", "<NAME>A</NAME><NAME>"),
                 valid.replace("<NAME>", "<unknown>x</unknown><NAME>"),
                 valid.replace("SKU42", "=bad"),
-                valid.replace("SKU42", "ITEM/42"),
                 valid.replace("demo", "u".repeat(101)),
-                valid.replace("1200", "-1"),
-                valid.replace("1200", "0"),
                 valid.replace("1200", "9".repeat(101)),
                 valid.replace("demo", ""),
                 valid.replace("가상 배송지", "a".repeat(101)),
@@ -331,9 +358,9 @@ class OrderControllerTest extends OrderTestSupport {
                     .transaction(
                             c -> update(c, "ALTER TABLE ORDER_TB ADD CONSTRAINT reject_pen CHECK (ITEM_ID <> 'pen')"));
         }
-        var body = Files.readString(Path.of("scripts/orders.xml")).replace("<orders>", """
-                <orders>
+        var body = Files.readString(Path.of("scripts/orders.xml")).replace("</orders>", """
                 <ITEM><USER_ID>buyer1</USER_ID><ITEM_ID>ruler</ITEM_ID><ITEM_NAME>자</ITEM_NAME><PRICE>1</PRICE></ITEM>
+                </orders>
                 """);
         var reply = order(body);
         assertEquals(503, reply.statusCode());
@@ -342,14 +369,14 @@ class OrderControllerTest extends OrderTestSupport {
         var orderResult = json.getAsJsonObject("batch");
         var rows = orderResult.getAsJsonArray("rows");
         var first = rows.get(0).getAsJsonObject();
-        assertEquals(2, first.get("itemIndex").getAsInt());
+        assertEquals(1, first.get("itemIndex").getAsInt());
         assertEquals("CREATED", first.get("status").getAsString());
         assertEquals("A000", first.get("orderId").getAsString());
         assertEquals(orders.find("A000").receipt(), first.get("receipt").getAsString());
         var second = (collision ? orderResult.getAsJsonArray("issues").get(0) : rows.get(1)).getAsJsonObject();
-        assertEquals(3, second.get(collision ? "index" : "itemIndex").getAsInt());
+        assertEquals(2, second.get(collision ? "index" : "itemIndex").getAsInt());
         assertEquals(failure, second.get(collision ? "code" : "status").getAsString());
-        assertSkipped(reply, 1);
+        assertSkipped(reply, 3);
         assertNull(orders.find("A002"));
         stop();
         open();
@@ -363,10 +390,9 @@ class OrderControllerTest extends OrderTestSupport {
         var results = recovered.getAsJsonObject("batch").getAsJsonArray("rows");
         assertEquals(3, results.size());
         String[] items = {"paper", "pen", "ruler"};
-        int[] positions = {2, 3, 1};
         for (int i = 0; i < items.length; i++) {
             var row = results.get(i).getAsJsonObject();
-            assertEquals(positions[i], row.get("itemIndex").getAsInt());
+            assertEquals(i + 1, row.get("itemIndex").getAsInt());
             assertEquals(i == 0 ? "REPLAY" : "CREATED", row.get("status").getAsString());
             var stored = orders.find(row.get("orderId").getAsString());
             assertEquals(items[i], stored.order().itemId());
@@ -392,11 +418,20 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @Test
-    void preserveTextAndRejectSpacePaddedIds() throws Exception {
-        assertEquals(400, order(xml.replace("demo", " demo ")).statusCode());
-        assertEquals(201, order(xml.replace("가상 배송지", "가상 배송지 ")).statusCode());
-        assertEquals("가상 배송지 ", orders.find("A000").order().address());
-        assertEquals(409, order(xml).statusCode());
+    void preservesIdentifiersAndPriceWithoutNumericConversion() throws Exception {
+        var prices = java.util.List.of("0", "-1", "0012.50", "1,000");
+        for (int i = 0; i < prices.size(); i++) {
+            var price = prices.get(i);
+            String input = xml.replace("demo", "고객 1")
+                    .replace("SKU42", "품목/42")
+                    .replace("1200", price)
+                    .replace("가상 배송지", "가상 배송지 ");
+            assertEquals(201, order(input, "price:" + i).statusCode());
+            var stored = orders.find("A00" + i).order();
+            assertEquals(price, stored.price());
+            assertEquals("가상 배송지 ", stored.address());
+            assertEquals("품목/42", stored.itemId());
+        }
     }
 
     private void blockUploads(CountDownLatch entered, CountDownLatch release, AtomicInteger attempts) throws Exception {
@@ -518,17 +553,19 @@ class OrderControllerTest extends OrderTestSupport {
         assertTrue(id.matches("[A-Z][0-9]{3}"));
         assertEquals("가상", orders.find(id).order().name());
         assertEquals(1, orders.pending(null, 10).size());
-        assertEquals(200, order(header + item).statusCode());
+        assertEquals(200, order(fragments).statusCode());
+        assertEquals(409, order(fragments.replace("u3", "other")).statusCode());
+        assertEquals(409, order(header + item).statusCode());
         assertEquals(409, order(header + item.replace("3000", "3200")).statusCode());
-        assertEquals(422, order(item).statusCode());
+        assertEquals(422, order(item, "only-item").statusCode());
         assertFalse(String.join(" ", lines).contains("배송지"));
     }
 
     @Test
     void orderRequestValidatesAllFieldsBeforeSavingAndReplaysByKey() throws Exception {
         String body = Files.readString(Path.of("scripts/orders.xml"));
-        assertEquals(400, order(body.replace("16000", "-1")).statusCode());
-        assertEquals(400, order(body.replace(">pen<", ">paper<")).statusCode());
+        assertEquals(400, order(body.replace("16000", "")).statusCode());
+        assertEquals(400, order(body.replace(">pen<", "><")).statusCode());
         assertEquals(
                 400, order(body.replace("</orders>", "<!DOCTYPE x></orders>")).statusCode());
         assertTrue(orders.pending(null, 1).isEmpty());
@@ -539,6 +576,47 @@ class OrderControllerTest extends OrderTestSupport {
                 post("/orders", body, "Content-Type", "application/xml", "Idempotency-Key", "next")
                         .statusCode());
         assertEquals(4, orders.pending(null, 10).size());
+    }
+
+    @Test
+    void everyRepeatedItemIsANewOrderAndOneRequestCanOnlyWinOnce() throws Exception {
+        String item = xml.substring(xml.indexOf("<ITEM>"), xml.indexOf("</ITEM>") + 7);
+        String body = xml.replace(item, item + item + item.replace("1200", "0"));
+        var replies = race(12, i -> order(body));
+        assertEquals(1, replies.stream().filter(r -> r.statusCode() == 201).count());
+        assertEquals(11, replies.stream().filter(r -> r.statusCode() == 200).count());
+        assertEquals("1200", orders.find("A000").order().price());
+        assertEquals("1200", orders.find("A001").order().price());
+        assertEquals("0", orders.find("A002").order().price());
+        stop();
+        open();
+        var replay = order(body);
+        assertEquals(200, replay.statusCode());
+        assertTrue(replies.stream()
+                .allMatch(r -> r.body().replace("CREATED", "REPLAY").equals(replay.body())));
+        assertEquals(409, order(xml).statusCode());
+        assertEquals(3, orders.pending(null, 10).size());
+        assertEquals(201, order(body, "another").statusCode());
+        assertEquals(6, orders.pending(null, 10).size());
+    }
+
+    @Test
+    void competingFilesCannotMixTheirItems() throws Exception {
+        String body = Files.readString(Path.of("scripts/orders.xml"));
+        String other = body.replace("pen", "pencil").replace("paper", "book");
+        var replies = race(12, i -> order(i % 2 == 0 ? body : other));
+        assertEquals(1, replies.stream().filter(r -> r.statusCode() == 201).count());
+        assertEquals(5, replies.stream().filter(r -> r.statusCode() == 200).count());
+        assertEquals(6, replies.stream().filter(r -> r.statusCode() == 409).count());
+        assertEquals(2, orders.pending(null, 4).size());
+        var expected = replies.get(0).statusCode() == 409
+                ? java.util.List.of("book", "pencil")
+                : java.util.List.of("paper", "pen");
+        assertEquals(
+                expected,
+                java.util.List.of(
+                        orders.find("A000").order().itemId(),
+                        orders.find("A001").order().itemId()));
     }
 
     @Test
@@ -568,7 +646,7 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @Test
-    void mixedRequestReusesTheConfirmedNumberAndSkipsConsecutiveCollisions() throws Exception {
+    void changedRequestCannotAppendRowsAndNewRequestSkipsConsecutiveCollisions() throws Exception {
         assertEquals(201, order(xml).statusCode());
         var first = orders.find("A000");
         orders.insert(sample("A001", 1));
@@ -576,18 +654,22 @@ class OrderControllerTest extends OrderTestSupport {
         String extra = "<ITEM><USER_ID>demo</USER_ID><ITEM_ID>SKU43</ITEM_ID>"
                 + "<ITEM_NAME>노트</ITEM_NAME><PRICE>2000</PRICE></ITEM>";
         var requestXml = xml.replace("</orders>", extra + "</orders>");
-        var response = order(requestXml);
+        assertEquals(409, order(requestXml).statusCode());
+        assertNull(orders.find("A003"));
+        var response = order(requestXml, "new");
         assertEquals(201, response.statusCode());
         assertEquals(first, orders.find("A000"));
         assertEquals(sample("A001", 1), orders.find("A001").order());
         assertEquals(sample("A002", 2), orders.find("A002").order());
-        assertEquals("SKU43", orders.find("A003").order().itemId());
+        assertEquals("SKU42", orders.find("A003").order().itemId());
+        assertEquals("SKU43", orders.find("A004").order().itemId());
         stop();
         open();
-        var replay = order(requestXml);
+        assertEquals(409, order(requestXml).statusCode());
+        var replay = order(requestXml, "new");
         assertEquals(200, replay.statusCode());
         assertEquals(response.body().replace("CREATED", "REPLAY"), replay.body());
-        assertEquals(4, orders.pending(null, 5).size());
+        assertEquals(5, orders.pending(null, 6).size());
     }
 
     @Test
@@ -599,11 +681,11 @@ class OrderControllerTest extends OrderTestSupport {
             }
         });
         assertEquals(409, order(xml).statusCode());
-        assertEquals(200, order(xml.replace("1200", "1300")).statusCode());
+        assertEquals(409, order(xml.replace("1200", "1300")).statusCode());
         stop();
         open();
         assertEquals(409, order(xml).statusCode());
-        assertEquals(200, order(xml.replace("1200", "1300")).statusCode());
+        assertEquals(409, order(xml.replace("1200", "1300")).statusCode());
         orders.db().transaction(c -> update(c, "UPDATE ORDER_TB SET ITEM_ID='other' WHERE ORDER_ID='A000'"));
         assertEquals(409, order(xml).statusCode());
         stop();
@@ -619,12 +701,12 @@ class OrderControllerTest extends OrderTestSupport {
         for (var input : new String[] {xml, xml.replace("1200", "1500")}) {
             var result = order(input);
             assertEquals(409, result.statusCode());
-            assertTrue(result.body().contains("ORDER_HISTORY_MISSING"));
+            assertTrue(result.body().contains(input.equals(xml) ? "ORDER_HISTORY_MISSING" : "CONFLICT"));
             assertNull(orders.find("A000"));
             stop();
             open();
         }
-        assertEquals(201, order(xml.replace("SKU42", "SKU43")).statusCode());
+        assertEquals(201, order(xml.replace("SKU42", "SKU43"), "new").statusCode());
         assertEquals("SKU43", orders.find("A001").order().itemId());
     }
 
@@ -665,7 +747,8 @@ class OrderControllerTest extends OrderTestSupport {
         orders.db().transaction(c -> update(c, "ALTER TABLE ORDER_TB DROP CONSTRAINT reject_paper"));
         stop();
         open();
-        assertEquals(201, order(xml).statusCode());
+        assertEquals(409, order(xml).statusCode());
+        assertEquals(201, order(xml, "other").statusCode());
         assertEquals("SKU42", orders.find("A001").order().itemId());
         assertEquals(201, order(requestXml).statusCode());
         assertEquals("paper", orders.find("A000").order().itemId());
@@ -689,15 +772,16 @@ class OrderControllerTest extends OrderTestSupport {
 
     @Test
     void mixedErrorsKeepInputPositionsAndDatabaseFailureTakesPriority() throws Exception {
-        assertEquals(201, order(xml).statusCode());
         orders.db()
                 .transaction(c -> update(c, "ALTER TABLE ORDER_TB ADD CONSTRAINT reject_b CHECK (ITEM_ID <> 'SKU43')"));
         var item = xml.substring(xml.indexOf("<ITEM>"), xml.indexOf("</ITEM>") + 7);
         var body = xml.replace(
                 item, item.replace("SKU42", "SKU44") + item.replace("SKU42", "SKU43") + item.replace("1200", "1300"));
+        assertEquals(503, order(body).statusCode());
+        orders.db().transaction(c -> update(c, "UPDATE ORDER_TB SET PRICE='999' WHERE ORDER_ID='A000'"));
         var response = order(body);
         assertEquals(503, response.statusCode());
-        assertSkipped(response, 1);
+        assertSkipped(response, 3);
         var orderResult = com.google.gson.JsonParser.parseString(response.body())
                 .getAsJsonObject()
                 .getAsJsonObject("batch");
@@ -713,33 +797,15 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @Test
-    void lostNumberFileBlocksOnlyAmbiguousOrdersBeforeAnyWrite() throws Exception {
+    void existingProductsNeverBlockANewPurchaseWithoutLocalHistory() throws Exception {
         assertEquals(201, order(xml).statusCode());
         stop();
         open(
                 new ExportService(orders, journal, (id, bytes) -> Upload.Outcome.SENT),
                 journal.resolve("different-machine"));
-        String extra = "<ITEM><USER_ID>demo</USER_ID><ITEM_ID>AAA</ITEM_ID>"
-                + "<ITEM_NAME>노트</ITEM_NAME><PRICE>2000</PRICE></ITEM>";
-        var ambiguous = order(xml.replace("</orders>", extra + "</orders>"));
-        assertEquals(409, ambiguous.statusCode());
-        assertSkipped(ambiguous, 2);
-        var body = com.google.gson.JsonParser.parseString(ambiguous.body()).getAsJsonObject();
-        assertEquals("ORDER_HISTORY_MISSING", body.get("status").getAsString());
-        var orderResult = body.getAsJsonObject("batch");
-        assertEquals(0, orderResult.getAsJsonArray("rows").size());
-        assertEquals(
-                1,
-                orderResult
-                        .getAsJsonArray("issues")
-                        .get(0)
-                        .getAsJsonObject()
-                        .get("index")
-                        .getAsInt());
-        assertEquals(409, order(xml).statusCode());
-        assertEquals(1, orders.pending(null, 10).size());
-        assertEquals(201, order(xml.replace("SKU42", "another")).statusCode());
-        assertFalse((ambiguous.body() + lines).contains("SKU42"));
+        assertEquals(201, order(xml, "new").statusCode());
+        assertEquals("SKU42", orders.find("A001").order().itemId());
+        assertEquals(200, order(xml, "new").statusCode());
         stop();
         open();
         assertEquals(200, order(xml).statusCode());
@@ -753,15 +819,14 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @ParameterizedTest
-    @CsvSource({"false, ORDER_NUMBERS_EXHAUSTED", "true, ORDER_HISTORY_MISSING"})
-    void collisionAtCapacityReportsCommittedRowsEvenAfterRestart(boolean sameItem, String reason) throws Exception {
+    @ValueSource(booleans = {false, true})
+    void collisionAtCapacityReportsCommittedRowsEvenAfterRestart(boolean sameItem) throws Exception {
         leaveNumbers(2);
         var other = sameItem ? new Order("Z999", "demo", "SKU43", "테스트", "가상 배송지", "노트", "1000") : sample("Z999", 1);
         orders.insert(other);
-        // 입력은 SKU43, SKU42 순이지만 저장은 상품번호 순이다.
         String firstItem = "<ITEM><USER_ID>demo</USER_ID><ITEM_ID>SKU43</ITEM_ID>"
                 + "<ITEM_NAME>노트</ITEM_NAME><PRICE>2000</PRICE></ITEM>";
-        String body = xml.replace("<ITEM>", firstItem + "<ITEM>");
+        String body = xml.replace("</orders>", firstItem + "</orders>");
         var first = order(body);
         assertEquals(409, first.statusCode());
         var json = com.google.gson.JsonParser.parseString(first.body()).getAsJsonObject();
@@ -772,19 +837,19 @@ class OrderControllerTest extends OrderTestSupport {
         var saved = rows.get(0).getAsJsonObject();
         assertEquals("CREATED", saved.get("status").getAsString());
         assertEquals("Z998", saved.get("orderId").getAsString());
-        assertEquals(2, saved.get("itemIndex").getAsInt());
+        assertEquals(1, saved.get("itemIndex").getAsInt());
         var issue = orderResult.getAsJsonArray("issues").get(0).getAsJsonObject();
         assertEquals("ORDER_NUMBERS_EXHAUSTED", issue.get("code").getAsString());
-        assertEquals(1, issue.get("index").getAsInt());
+        assertEquals(2, issue.get("index").getAsInt());
         stop();
         open();
         var retry = order(body);
         assertEquals(409, retry.statusCode());
-        String expected = first.body().replace("ORDER_NUMBERS_EXHAUSTED", reason);
+        String expected = first.body();
         assertEquals(expected.replace("CREATED", "REPLAY"), retry.body());
         var changed = order(body.replace("1200", "1300"));
         assertEquals(409, changed.statusCode());
-        assertEquals(expected.replace("CREATED", "CONFLICT"), changed.body());
+        assertTrue(changed.body().contains("CONFLICT"));
         assertEquals("SKU42", orders.find("Z998").order().itemId());
         assertEquals(other, orders.find("Z999").order());
         assertEquals(2, orders.pending(null, 3).size());
@@ -804,7 +869,7 @@ class OrderControllerTest extends OrderTestSupport {
         assertTrue(reply.body().contains("ORDER_NUMBERS_EXHAUSTED"));
         assertSkipped(reply, 3);
         assertNull(orders.find("Z999"));
-        assertEquals(201, order(xml.replace("SKU42", "SKU44")).statusCode());
+        assertEquals(201, order(xml.replace("SKU42", "SKU44"), "new").statusCode());
         assertEquals("SKU44", orders.find("Z999").order().itemId());
     }
 
@@ -820,19 +885,22 @@ class OrderControllerTest extends OrderTestSupport {
     }
 
     @Test
-    void rejectsDuplicateHeaderAndUnknownInputBeforeReservingNumbers() throws Exception {
+    void allowsIdenticalHeadersButRejectsConflictingCustomerDetails() throws Exception {
         String header = xml.lines()
                 .filter(line -> line.contains("<HEADER>"))
                 .findFirst()
                 .orElseThrow();
-        assertEquals(400, order(xml.replace(header, header + header)).statusCode());
+        assertEquals(
+                400,
+                order(xml.replace(header, header + header.replace("테스트", "다른 이름")))
+                        .statusCode());
         assertEquals(400, order(xml.replace("ITEM_NAME", "UNKNOWN")).statusCode());
-        assertEquals(201, order(xml).statusCode());
+        assertEquals(201, order(xml.replace(header, header + header)).statusCode());
         assertNotNull(orders.find("A000"));
     }
 
     @Test
-    void changingInputOrderPreservesNumbersAndTracksOriginalPositions() throws Exception {
+    void swappingItemsWithTheSameKeyIsAConflict() throws Exception {
         String body = Files.readString(Path.of("scripts/orders.xml"));
         var fields = body.lines().filter(line -> line.contains("<ITEM>")).toList();
         var first = order(body);
@@ -840,13 +908,8 @@ class OrderControllerTest extends OrderTestSupport {
                 .replace(fields.get(1), fields.get(0))
                 .replace("TEMP", fields.get(1)));
         assertEquals(201, first.statusCode());
-        assertEquals(200, swapped.statusCode());
-        var rows = com.google.gson.JsonParser.parseString(swapped.body())
-                .getAsJsonObject()
-                .getAsJsonObject("batch")
-                .getAsJsonArray("rows");
-        assertEquals(2, rows.get(0).getAsJsonObject().get("itemIndex").getAsInt());
-        assertEquals(1, rows.get(1).getAsJsonObject().get("itemIndex").getAsInt());
+        assertEquals(409, swapped.statusCode());
+        assertEquals(first.body().replace("CREATED", "REPLAY"), order(body).body());
         assertEquals(2, orders.pending(null, 10).size());
     }
 

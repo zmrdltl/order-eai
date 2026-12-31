@@ -30,17 +30,26 @@ public final class ReportCsv {
         var csv = new ByteArrayOutputStream();
         csv.writeBytes(HEADER.getBytes(StandardCharsets.UTF_8));
         orders.forEachReportRow((id, itemId, price) -> {
-            if (!Order.ID.matcher(id).matches()
-                    || itemId == null
-                    || !Order.CODE.matcher(itemId).matches()
-                    || price == null
-                    || !Order.PRICE.matcher(price).matches()) {
+            try {
+                if (!Order.ID.matcher(id).matches()) {
+                    throw new IllegalArgumentException();
+                }
+                Order.checkReportField(itemId);
+                Order.checkReportField(price);
+            } catch (IllegalArgumentException unsafe) {
                 audit.accept("export " + receipt + " INVALID_ROW " + Receipt.of("order", orders.applicantKey(), id));
                 throw new InvalidRow();
             }
-            String line = receipt + "," + id + "," + itemId + "," + price + "\r\n";
+            String line = receipt + "," + id + "," + field(itemId) + "," + field(price) + "\r\n";
             csv.writeBytes(line.getBytes(StandardCharsets.UTF_8));
         });
         return csv.toByteArray();
+    }
+
+    private static String field(String value) {
+        if (value.indexOf(',') < 0 && value.indexOf('"') < 0) {
+            return value;
+        }
+        return "\"" + value.replace("\"", "\"\"") + "\"";
     }
 }

@@ -45,8 +45,8 @@ def settings(check):
 def issued_input():
     try:
         with RESPONSE.open("rb") as file:
-            response = file.read(256 * 1024 + 1)
-        if len(response) > 256 * 1024:
+            response = file.read(2 * 1024 * 1024 + 1)
+        if len(response) > 2 * 1024 * 1024:
             raise ValueError
         payload = json.loads(response)["SAMPLE_DATA"]
         if not isinstance(payload, str):
@@ -57,7 +57,7 @@ def issued_input():
         elif len(payload) % 4 or not payload.endswith("=") or payload.endswith("==="):
             raise ValueError
         data = base64.b64decode(payload, validate=True)
-        if not 0 < len(data) <= 16 * 1024:
+        if not 0 < len(data) <= 1024 * 1024:
             raise ValueError
         return response, data
     except (KeyError, ValueError, TypeError, OSError):

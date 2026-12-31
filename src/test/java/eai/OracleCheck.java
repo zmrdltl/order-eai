@@ -143,13 +143,8 @@ class OracleCheck {
                         orderService.accept(valid, "second", "trace").rows().get(0);
                 assertEquals(Order.Outcome.CREATED, accepted.status());
                 assertEquals("A000", accepted.orderId());
-                assertEquals(
-                        "A001",
-                        orderService
-                                .accept(valid, "first", "trace")
-                                .rows()
-                                .get(0)
-                                .orderId());
+                assertThrows(OrderService.RequestConflict.class, () -> orderService.accept(valid, "first", "trace"));
+                assertNull(orders.find("A001"));
             }
         }
     }

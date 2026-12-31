@@ -7,7 +7,7 @@ import java.util.HexFormat;
 import java.util.regex.Pattern;
 
 public final class Receipt {
-    private static final Pattern REQUEST_KEY = Pattern.compile("[A-Za-z0-9_-]{1,64}");
+    private static final Pattern REQUEST_KEY = Pattern.compile("[A-Za-z0-9._:~-]{1,255}");
 
     private Receipt() {}
 

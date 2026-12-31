@@ -179,7 +179,7 @@ class AccessResponseParserTest {
                 () -> AccessResponseParser.decode(response("1522", "<orders/>"), INPUT.getBytes(UTF_8)));
         assertThrows(
                 IllegalArgumentException.class,
-                () -> AccessResponseParser.decode(new byte[262145], INPUT.getBytes(UTF_8)));
+                () -> AccessResponseParser.decode(new byte[2 * 1024 * 1024 + 1], INPUT.getBytes(UTF_8)));
     }
 
     @Test

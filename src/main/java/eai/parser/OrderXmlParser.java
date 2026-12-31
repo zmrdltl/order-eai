@@ -23,7 +23,7 @@ import org.xml.sax.SAXException;
 import org.xml.sax.helpers.DefaultHandler;
 
 public final class OrderXmlParser {
-    public static final int LIMIT = 16 * 1024;
+    public static final int LIMIT = 1024 * 1024;
     private static final Pattern DECLARATION =
             Pattern.compile("^<\\?xml\\s+[^?]*?encoding\\s*=\\s*['\"]([^'\"]+)['\"]", Pattern.CASE_INSENSITIVE);
     private static final Charset KOREAN = Charset.forName("EUC-KR");
@@ -40,6 +40,8 @@ public final class OrderXmlParser {
         factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
         factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
         factory.setAttribute("jdk.xml.maxElementDepth", 3);
+        factory.setIgnoringComments(true);
+        factory.setCoalescing(true);
         factory.setXIncludeAware(false);
         factory.setExpandEntityReferences(false);
     }

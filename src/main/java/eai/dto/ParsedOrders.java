@@ -3,7 +3,8 @@ package eai.dto;
 import eai.model.Order;
 import java.util.List;
 
-public record ParsedOrders(List<Line> lines, int unmatchedItems, int unusedHeaders, List<OrderIssue> issues) {
+public record ParsedOrders(
+        String fingerprint, List<Line> lines, int unmatchedItems, int unusedHeaders, List<OrderIssue> issues) {
     public ParsedOrders {
         lines = List.copyOf(lines);
         issues = List.copyOf(issues);

@@ -60,6 +60,16 @@ class ExportServiceTest extends OrderTestSupport {
     }
 
     @Test
+    void quotesFieldsAndPreservesPriceText() throws Exception {
+        orders.accept(new Order("A001", null, "한정/판,\"A\"", null, null, null, "1,200.00"));
+        var exports = new ExportService(orders, journal, (id, bytes) -> {
+            assertTrue(new String(bytes, StandardCharsets.UTF_8).endsWith(",A001,\"한정/판,\"\"A\"\"\",\"1,200.00\"\r\n"));
+            return Upload.Outcome.SENT;
+        });
+        assertEquals(ExportJournal.State.SENT, exports.request("export").state());
+    }
+
+    @Test
     void concurrentRequestsClaimExactlyOneUpload() throws Exception {
         orders.accept(sample("A001", 1));
         var attempts = new AtomicInteger();
@@ -382,6 +392,6 @@ class ExportServiceTest extends OrderTestSupport {
     void invalidKeyRejectedBeforeUpload() {
         var exports = new ExportService(orders, journal, (id, bytes) -> fail());
         assertThrows(IllegalArgumentException.class, () -> exports.request("../test"));
-        assertThrows(IllegalArgumentException.class, () -> exports.request("a".repeat(65)));
+        assertThrows(IllegalArgumentException.class, () -> exports.request("a".repeat(256)));
     }
 }

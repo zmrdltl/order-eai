@@ -127,15 +127,8 @@ public record OrderRepository(Database db, String applicantKey) {
         });
     }
 
-    @FunctionalInterface
-    public interface NumberConsumer {
-        void accept(String orderId, String userId, String itemId);
-    }
-
-    public void forEachNumber(NumberConsumer consumer) throws SQLException {
-        scan("""
-                SELECT ORDER_ID, USER_ID, ITEM_ID FROM ORDER_TB WHERE APPLICANT_KEY=?
-                """, 512, row -> consumer.accept(row.getString(1), row.getString(2), row.getString(3)));
+    public void forEachNumber(java.util.function.Consumer<String> consumer) throws SQLException {
+        scan("SELECT ORDER_ID FROM ORDER_TB WHERE APPLICANT_KEY=?", 512, row -> consumer.accept(row.getString(1)));
     }
 
     @FunctionalInterface

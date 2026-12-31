@@ -32,8 +32,8 @@ public final class OrderController implements AutoCloseable {
     public static final int DRAIN_SECONDS = 20;
     private static final Gson JSON = new Gson();
     private static final Pattern ORDER_PATH = Pattern.compile("/orders/(" + Order.ID.pattern() + ")");
-    private static final Pattern XML_TYPE =
-            Pattern.compile("(?i)application/xml(?:\\s*;\\s*charset\\s*=\\s*(?:\"(utf-8|euc-kr)\"|(utf-8|euc-kr)))?");
+    private static final Pattern XML_TYPE = Pattern.compile(
+            "(?i)(?:application|text)/xml(?:\\s*;\\s*charset\\s*=\\s*(?:\"(utf-8|euc-kr)\"|(utf-8|euc-kr)))?");
 
     private final HttpServer server;
     private final ThreadPoolExecutor pool = new ThreadPoolExecutor(
@@ -155,11 +155,8 @@ public final class OrderController implements AutoCloseable {
         if (payload.length > OrderXmlParser.LIMIT) {
             return new Reply(413, "TOO_LARGE");
         }
-        var keys = x.getRequestHeaders().get("Idempotency-Key");
-        if (keys == null) {
-            return new Reply(400, "MISSING_IDEMPOTENCY_KEY");
-        }
-        if (keys.size() != 1 || !Receipt.validKey(keys.get(0))) {
+        String key = requestKey(x);
+        if (key == null) {
             return new Reply(400, "INVALID_IDEMPOTENCY_KEY");
         }
         ParsedOrders parsed;
@@ -168,18 +165,28 @@ public final class OrderController implements AutoCloseable {
         } catch (IllegalArgumentException invalid) {
             return new Reply(400, "INVALID");
         }
-        return orderReply(orderService.accept(parsed, keys.get(0), trace));
+        try {
+            return orderReply(orderService.accept(parsed, key, trace));
+        } catch (OrderService.RequestConflict conflict) {
+            return new Reply(409, "CONFLICT");
+        }
+    }
+
+    private static String requestKey(HttpExchange x) {
+        var keys = x.getRequestHeaders().get("Idempotency-Key");
+        if (keys != null && (keys.size() != 1 || !Receipt.validKey(keys.get(0)))) {
+            return null;
+        }
+        String key = keys == null ? UUID.randomUUID().toString() : keys.get(0);
+        x.getResponseHeaders().set("Idempotency-Key", key);
+        return key;
     }
 
     private Reply requestExport(HttpExchange x) throws IOException {
-        var keys = x.getRequestHeaders().get("Idempotency-Key");
-        if (keys == null
-                || keys.size() != 1
-                || !Receipt.validKey(keys.get(0))
-                || x.getRequestBody().read() != -1) {
+        String key = requestKey(x);
+        if (key == null || x.getRequestBody().read() != -1) {
             return new Reply(400, "INVALID");
         }
-        String key = keys.get(0);
         if (!reports.tryAcquire()) {
             x.getResponseHeaders().set("Retry-After", "2");
             return new Reply(503, "EXPORT_BUSY", exports.receipt(key));

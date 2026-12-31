@@ -15,11 +15,22 @@ public record Order(
 
     public static final int ID_CAPACITY = 26 * 1000;
     public static final Pattern ID = Pattern.compile("[A-Z][0-9]{3}");
-    public static final Pattern CODE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,99}");
-    public static final Pattern PRICE = Pattern.compile("(?=0*[1-9])[0-9]{1,100}");
+
+    private static final Pattern SIGNED_NUMBER = Pattern.compile("[+-][0-9]+(?:\\.[0-9]+)?");
+
+    public static void checkReportField(String value) {
+        checkText(value);
+        String text = value.strip();
+        if ("=+-@".indexOf(text.charAt(0)) >= 0 && !SIGNED_NUMBER.matcher(text).matches()) {
+            throw new IllegalArgumentException();
+        }
+    }
 
     public static void checkText(String value) {
-        if (value.isBlank() || value.length() > 100 || value.chars().anyMatch(Character::isISOControl)) {
+        if (value == null
+                || value.isBlank()
+                || value.codePointCount(0, value.length()) > 100
+                || value.chars().anyMatch(Character::isISOControl)) {
             throw new IllegalArgumentException();
         }
     }

@@ -38,9 +38,12 @@ public abstract class OrderTestSupport {
 
     protected void reserveAllBut(java.nio.file.Path path, int count) throws Exception {
         try (var numbers = new OrderNumbers(path, orders)) {
-            numbers.reserve(java.util.stream.IntStream.range(0, OrderNumbers.LIMIT - count)
-                    .mapToObj(i -> "occupied-" + i)
-                    .toList());
+            numbers.reserve(
+                    "prior",
+                    "history",
+                    java.util.stream.IntStream.range(0, OrderNumbers.LIMIT - count)
+                            .mapToObj(i -> "occupied-" + i)
+                            .toList());
         }
     }
 

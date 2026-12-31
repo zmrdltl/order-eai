@@ -21,7 +21,7 @@ import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.h2.mvstore.MVStoreException;
 
-/** 상품별로 주문을 저장하고 재전송 여부와 주문 상태를 확인한다. */
+/** 요청 전체를 대조한 뒤 상품 순번별로 주문을 저장한다. */
 public final class OrderService implements AutoCloseable {
     public static final String UNAVAILABLE = "ORDER_NUMBERS_UNAVAILABLE";
     public static final String EXHAUSTED = "ORDER_NUMBERS_EXHAUSTED";
@@ -65,20 +65,28 @@ public final class OrderService implements AutoCloseable {
         return row == null ? null : new OrderStatus(row.state().name(), row.receipt());
     }
 
-    public OrderResult accept(ParsedOrders input, String key, String trace) throws JournalUnavailable {
+    public static final class RequestConflict extends Exception {
+        @Serial
+        private static final long serialVersionUID = 1L;
+    }
+
+    public OrderResult accept(ParsedOrders input, String key, String trace) throws JournalUnavailable, RequestConflict {
+        String request = Receipt.of("request", key, "");
         var progress = new Progress(input, trace);
-        var tokens = input.lines().stream()
-                .map(line -> OrderNumbers.token(key, line))
-                .toList();
+        var tokens =
+                input.lines().stream().map(line -> request + "." + line.index()).toList();
         try {
-            // 확인된 번호만 재사용한다. 주문 내용은 매번 DB에서 대조한다.
-            var confirmed = numbers.confirmedSlots(tokens);
-            if (confirmed.size() == tokens.size()) {
-                progress.save(confirmed);
-            } else {
-                synchronized (locks[Math.floorMod(key.hashCode(), locks.length)]) {
-                    progress.reserveAndSave(tokens);
+            if (numbers.matches(request, input.fingerprint())) {
+                var confirmed = numbers.confirmedSlots(tokens);
+                if (confirmed.size() == tokens.size()) {
+                    progress.save(confirmed);
+                    return progress.result();
                 }
+            } else {
+                numbers.checkLegacy(key, input);
+            }
+            synchronized (locks[Math.floorMod(request.hashCode(), locks.length)]) {
+                progress.reserveAndSave(request, tokens);
             }
         } catch (MVStoreException unavailable) {
             throw new JournalUnavailable(unavailable, progress.result());
@@ -103,33 +111,23 @@ public final class OrderService implements AutoCloseable {
             }
         }
 
-        void reserveAndSave(List<String> tokens) {
-            if (numbers.hasUntrackedOrders()) {
-                for (int i = 0; i < tokens.size(); i++) {
-                    if (numbers.missingHistory(input.lines().get(i), tokens.get(i))) {
-                        reportExisting(tokens, MISSING_HISTORY);
-                        return;
-                    }
-                }
-            }
+        void reserveAndSave(String request, List<String> tokens) throws RequestConflict {
             try {
-                save(numbers.reserve(tokens));
+                save(numbers.reserve(request, input.fingerprint(), tokens));
             } catch (OrderNumbers.Exhausted full) {
-                reportExisting(tokens, EXHAUSTED);
+                reportExisting(tokens);
             }
         }
 
         // 신규 저장을 중단해도 배정 기록과 원본이 남은 주문은 조회해 응답에 포함한다.
-        private void reportExisting(List<String> tokens, String reason) {
+        private void reportExisting(List<String> tokens) {
             for (int i = 0; i < tokens.size(); i++) {
                 var line = input.lines().get(i);
                 String id = numbers.assignedId(tokens.get(i));
                 try {
                     var stored = id == null ? null : orders.lookup(id);
                     if (stored == null) {
-                        if (EXHAUSTED.equals(reason) || numbers.missingHistory(line, tokens.get(i))) {
-                            issue(reason, line.index());
-                        }
+                        issue(EXHAUSTED, line.index());
                         continue;
                     }
                     var prior = stored.compare(line.order(id));
@@ -235,7 +233,7 @@ public final class OrderService implements AutoCloseable {
 
         OrderResult result() {
             if (rows.size() < input.lines().size()) {
-                // 처리 순서와 원문 순서가 다르다. 고객 순번은 상품 순번과 섞지 않는다.
+                // 고객 순번은 상품 순번과 섞지 않는다.
                 var reported = new BitSet();
                 for (var row : rows) {
                     reported.set(row.itemIndex());

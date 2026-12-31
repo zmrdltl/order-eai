@@ -20,7 +20,9 @@
 2. **배송 확인** — 접수 응답의 주문번호로 `GET {{BASE_URL}}/orders/{orderId}`를 호출한다. `SENT`는 조회한 주문 한 건의 결과다.
 3. **회계 파일 전송** — `POST {{BASE_URL}}/exports`를 본문 없이 보낸다. [응답 코드](#회계-파일-전송)로 새 파일을 보냈는지 확인한다.
 
-두 POST 요청에 각각 [요청 키](../README.md#api)를 넣는다. XML은 `issued` 모드에서 `SAMPLE_DATA`로 만들고 정상 종료할 때 삭제한다. 파일을 찾지 못하면 앱 실행 후 다시 선택한다.
+재전송을 확인하려면 **Headers**에서 첫 요청부터 [`Idempotency-Key`](../README.md#api)를 지정한다. 키 없이 두 번 보내면 두 번 모두 새 요청으로 처리한다.
+
+XML은 `issued` 모드에서 `SAMPLE_DATA`로 만들고 정상 종료할 때 삭제한다. 파일을 찾지 못하면 앱 실행 후 다시 선택한다.
 
 ## 처음 설정할 때
 
@@ -67,12 +69,14 @@ chmod 600 .env.local
 
 | HTTP | 주요 오류 | 확인할 사항 |
 | --- | --- | --- |
-| 409 | `CONFLICT` | 같은 고객·상품의 기존 주문과 내용이 다르다. |
+| 409 | `CONFLICT` | 같은 키로 다른 파일을 보냈거나 저장된 주문이 원본과 다르다. 먼저 기존 주문을 확인한다. |
 | 409 | `ORDER_NUMBERS_EXHAUSTED` | 남은 번호가 부족하다. 저장된 주문과 실패한 상품의 순번을 확인한다. |
-| 409 | `ORDER_HISTORY_MISSING` | 확정한 주문이 DB에 없거나 기존 주문의 배정 기록이 없다. 주문 DB와 `local/run/numbers/`의 복구 시점을 확인한다. |
+| 409 | `ORDER_HISTORY_MISSING` | 배정 기록에 있는 확정 주문이 DB에 없다. 주문 DB와 `local/run/numbers/`의 복구 시점을 확인한다. |
 | 503 | `ORDER_NUMBERS_UNAVAILABLE` | 먼저 `batch.rows`에서 저장된 주문을 확인한다. 번호 기록 폴더의 권한과 디스크 상태를 복구한 뒤 같은 키와 내용으로 재시도한다. |
 | 422 | `FIELD_TOO_LONG` | Oracle 컬럼의 바이트 한도를 넘었다. 입력 길이를 확인한다. |
 | 503 | `ORDER_ACCEPT_ERROR`, `ORDER_REPLAY_LOOKUP` | 같은 키와 내용으로 재시도한다. 연결을 얻지 못하면 새 번호를 반납하고, 저장 여부가 불분명하면 번호를 유지한다. |
+
+이전 버전은 고객과 상품별로 번호를 기록했다. 이전 키와 고객·상품 조합이 겹치면 파일 전체를 대조할 수 없어 `409 CONFLICT`를 반환한다. 기존 주문을 확인한 뒤 새 구매에만 새 키를 쓴다. `local/run/numbers/`를 잃으면 DB만으로는 재전송을 구분할 수 없다.
 
 배송 보류 시 상품번호·주소 누락, 주문번호 형식, 기존 배송과의 불일치를 확인한다. 주문 확인(`ORDER_READ`), 배송 저장(`SHIPMENT_WRITE`), 상태 갱신(`ORDER_STATUS`) 중 DB 연결이 끊기면 다음 주기에 재시도한다.
 

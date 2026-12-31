@@ -4,11 +4,12 @@ import eai.dto.OrderIssue;
 import eai.dto.ParsedOrders;
 import eai.dto.ParsedOrders.Line;
 import eai.model.Order;
+import eai.model.Receipt;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 
 /** XML에 나타난 순서와 무관하게 USER_ID로 고객과 상품을 연결한다. */
 final class OrderMatcher {
@@ -17,25 +18,34 @@ final class OrderMatcher {
     private record Item(int index, String userId, String itemId, String itemName, String price) {}
 
     private final Map<String, Header> headers = new LinkedHashMap<>();
-    private final Map<String, Item> items = new TreeMap<>();
+    private final List<Item> items = new ArrayList<>();
+    private final StringBuilder content = new StringBuilder();
+    private int headerCount;
 
     void addHeader(String userId, String name, String address) {
+        Order.checkText(userId);
         Order.checkText(name);
         Order.checkText(address);
-        var header = new Header(headers.size() + 1, name, address);
-        if (!Order.CODE.matcher(userId).matches() || headers.putIfAbsent(userId, header) != null) {
+        var prior = headers.putIfAbsent(userId, new Header(++headerCount, name, address));
+        if (prior != null && (!prior.name().equals(name) || !prior.address().equals(address))) {
             throw new IllegalArgumentException();
         }
+        append("HEADER", userId, name, address);
     }
 
     void addItem(String userId, String itemId, String itemName, String price) {
+        Order.checkText(userId);
+        Order.checkReportField(itemId);
         Order.checkText(itemName);
-        var item = new Item(items.size() + 1, userId, itemId, itemName, price);
-        if (!Order.CODE.matcher(userId).matches()
-                || !Order.CODE.matcher(itemId).matches()
-                || !Order.PRICE.matcher(price).matches()
-                || items.putIfAbsent(userId + "\0" + itemId, item) != null) {
-            throw new IllegalArgumentException();
+        Order.checkReportField(price);
+        items.add(new Item(items.size() + 1, userId, itemId, itemName, price));
+        append("ITEM", userId, itemId, itemName, price);
+    }
+
+    // 연결되지 않은 행도 요청의 일부다. XML에 올 수 없는 NUL로 필드를 구분한다.
+    private void append(String... fields) {
+        for (String field : fields) {
+            content.append(field).append('\0');
         }
     }
 
@@ -46,8 +56,7 @@ final class OrderMatcher {
         var lines = new ArrayList<Line>();
         var used = new HashSet<String>();
         var issues = new ArrayList<OrderIssue>();
-        // 처리 순서는 고객·상품 순이다. 오류 위치는 원문에서 고객과 상품을 각각 센 순번이다.
-        for (var item : items.values()) {
+        for (var item : items) {
             var header = headers.get(item.userId());
             if (header == null) {
                 issues.add(new OrderIssue("MISSING_HEADER", item.index()));
@@ -68,6 +77,11 @@ final class OrderMatcher {
                 issues.add(new OrderIssue("UNUSED_HEADER", header.index()));
             }
         });
-        return new ParsedOrders(lines, items.size() - lines.size(), headers.size() - used.size(), issues);
+        return new ParsedOrders(
+                Receipt.of("xml", "", content.toString()),
+                lines,
+                items.size() - lines.size(),
+                headers.size() - used.size(),
+                issues);
     }
 }

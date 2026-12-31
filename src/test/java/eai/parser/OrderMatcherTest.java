@@ -22,8 +22,8 @@ class OrderMatcherTest {
         var result = matcher.match();
         assertEquals(
                 List.of(
-                        new ParsedOrders.Line(3, "a", "p", "하나", "서울", "펜", "500"),
-                        new ParsedOrders.Line(1, "b", "p", "둘", "부산", "펜", "500")),
+                        new ParsedOrders.Line(1, "b", "p", "둘", "부산", "펜", "500"),
+                        new ParsedOrders.Line(3, "a", "p", "하나", "서울", "펜", "500")),
                 result.lines());
         assertEquals(1, result.unmatchedItems());
         assertEquals(1, result.unusedHeaders());
@@ -37,6 +37,9 @@ class OrderMatcherTest {
         matcher.addHeader("a", "하나", "서울");
         matcher.addItem("a", "p", "펜", "500");
         assertThrows(IllegalArgumentException.class, () -> matcher.addHeader("a", "둘", "부산"));
-        assertThrows(IllegalArgumentException.class, () -> matcher.addItem("a", "p", "펜", "600"));
+        matcher.addItem("a", "p", "펜", "600");
+        assertEquals(
+                List.of("500", "600"),
+                matcher.match().lines().stream().map(ParsedOrders.Line::price).toList());
     }
 }

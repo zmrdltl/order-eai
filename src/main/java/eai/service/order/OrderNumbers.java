@@ -11,10 +11,8 @@ import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.BitSet;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.h2.mvstore.MVStore;
@@ -35,7 +33,8 @@ final class OrderNumbers implements AutoCloseable {
     private final Map<String, Integer> pending;
     private final Map<String, Slot> confirmed = new ConcurrentHashMap<>();
     private final BitSet used = new BitSet(LIMIT);
-    private final Set<String> untracked = new HashSet<>();
+    private final Map<String, String> requests;
+    private final Map<String, Integer> legacy;
     private final Object writer = new Object();
     private final AtomicLong changed = new AtomicLong();
     private volatile long saved;
@@ -49,7 +48,12 @@ final class OrderNumbers implements AutoCloseable {
                 .autoCommitDisabled()
                 .open();
         try {
-            assigned = store.openMap("lines");
+            legacy = store.openMap("lines");
+            requests = store.openMap("requests");
+            assigned = store.openMap("positions");
+            for (int n : legacy.values()) {
+                used.set(n);
+            }
             pending = store.openMap("pending");
             for (int n : assigned.values()) {
                 used.set(n);
@@ -61,35 +65,33 @@ final class OrderNumbers implements AutoCloseable {
         }
     }
 
-    static String token(String key, ParsedOrders.Line line) {
-        return token(key, line.userId(), line.itemId());
+    private void markExisting(String orderId) {
+        if (Order.ID.matcher(orderId).matches()) {
+            used.set(index(orderId));
+        }
     }
 
-    private static String token(String key, String userId, String itemId) {
-        return Receipt.of("line", key, userId + "\0" + itemId);
+    boolean matches(String request, String fingerprint) throws OrderService.RequestConflict {
+        String previous = requests.get(request);
+        if (previous == null) {
+            return false;
+        }
+        if (!previous.equals(fingerprint)) {
+            throw new OrderService.RequestConflict();
+        }
+        return true;
     }
 
-    private void markExisting(String orderId, String userId, String itemId) {
-        if (!Order.ID.matcher(orderId).matches()) {
+    // 구버전의 상품별 기록은 원래 파일 전체와 대조할 수 없다.
+    void checkLegacy(String key, ParsedOrders input) throws OrderService.RequestConflict {
+        if (legacy.isEmpty()) {
             return;
         }
-        int n = index(orderId);
-        if (userId != null && itemId != null) {
-            // 구버전에서 키를 생략한 주문도 새 키와 안전하게 대조할 수 없다.
-            String pair = token("", userId, itemId);
-            if (!used.get(n) || Integer.valueOf(n).equals(assigned.get(pair))) {
-                untracked.add(pair);
+        for (var line : input.lines()) {
+            if (legacy.containsKey(Receipt.of("line", key, line.userId() + "\0" + line.itemId()))) {
+                throw new OrderService.RequestConflict();
             }
         }
-        used.set(n);
-    }
-
-    boolean hasUntrackedOrders() {
-        return !untracked.isEmpty();
-    }
-
-    boolean missingHistory(ParsedOrders.Line line, String token) {
-        return untracked.contains(token("", line)) && !assigned.containsKey(token);
     }
 
     String assignedId(String token) {
@@ -133,11 +135,13 @@ final class OrderNumbers implements AutoCloseable {
         return (char) ('A' + n / 1000) + Integer.toString(1000 + n % 1000).substring(1);
     }
 
-    // 요청 안에서 중복된 고객·상품은 파서가 미리 거절한다.
-    List<Slot> reserve(List<String> tokens) throws Exhausted {
+    List<Slot> reserve(String request, String fingerprint, List<String> tokens)
+            throws Exhausted, OrderService.RequestConflict {
         var result = new ArrayList<Slot>(tokens.size());
         long version;
         synchronized (this) {
+            // 대기 중에 다른 요청이 먼저 같은 키를 썼을 수 있다.
+            boolean known = matches(request, fingerprint);
             int available = LIMIT - used.cardinality();
             // 남은 번호가 충분하면 예약 여부를 두 번 조회할 필요가 없다.
             if (tokens.size() > available) {
@@ -147,6 +151,10 @@ final class OrderNumbers implements AutoCloseable {
                 if (required > available) {
                     throw new Exhausted();
                 }
+            }
+            // 번호가 충분할 때만 요청을 등록하고 첫 INSERT 전에 번호와 함께 저장한다.
+            if (!known && !tokens.isEmpty()) {
+                requests.put(request, fingerprint);
             }
             boolean allocated = false;
             for (var token : tokens) {

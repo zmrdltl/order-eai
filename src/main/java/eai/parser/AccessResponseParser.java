@@ -25,7 +25,7 @@ import javax.xml.parsers.ParserConfigurationException;
 public final class AccessResponseParser {
     private AccessResponseParser() {}
 
-    private static final int LIMIT = 256 * 1024;
+    private static final int LIMIT = 2 * 1024 * 1024;
     private static final int PHONE_LIMIT = 128;
     private static final Gson JSON =
             new GsonBuilder().setStrictness(Strictness.STRICT).create();
