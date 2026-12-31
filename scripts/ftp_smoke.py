@@ -1,14 +1,17 @@
 """로컬 FTP에서 새 파일 전송, 응답 유실, 재시작과 중복 실행을 확인한다."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import queue
 import re
 import secrets
 import socket
+import statistics
 import subprocess
 import tempfile
 import threading
@@ -87,8 +90,8 @@ def call(port, method, path, body=None, headers=None):
         connection.close()
 
 
-def await_state(port, order_id, state):
-    end = time.monotonic() + 12
+def await_state(port, order_id, state, timeout=12):
+    end = time.monotonic() + timeout
     while time.monotonic() < end:
         code, result = call(port, 'GET', '/orders/' + order_id)
         if code == 200 and result['status'] == state:
@@ -96,6 +99,74 @@ def await_state(port, order_id, state):
             return result['receipt']
         time.sleep(.05)
     raise AssertionError("state timeout")
+
+
+def measure_endpoints(work, options, drop):
+    """한 번에 70개씩 주문하고, 배송 조회와 회계 파일 전송을 따로 측정한다."""
+    work.mkdir()
+    database = options.get('ORDER_EAI_DB', 'H2')
+    options = options | dict(ORDER_EAI_APPLICANT_KEY='load_' + secrets.token_hex(8), ORDER_EAI_PERIOD='2')
+    xml = SAMPLE[:SAMPLE.index(PAPER)] + (PAPER * 9 + HELD) * 7 + b'</orders>'
+    orders = {}
+    timings = {}
+    existing = set(drop.iterdir())
+    reports = set()
+
+    def timed(label, *args, **kwargs):
+        begin = time.perf_counter()
+        status, result = call(port, *args, **kwargs)
+        timings.setdefault(label, []).append((time.perf_counter() - begin) * 1000)
+        return status, result
+
+    with start(work, options) as port:
+        for n in range(10):
+            headers = {'Content-Type': 'application/xml', 'Idempotency-Key': f'cart-load-{n}'}
+            code, result = timed('POST_orders_70', 'POST', '/orders', xml, headers)
+            assert code == 201 and result['batch']['savedItems'] == 70 and result['batch']['unmatchedItems'] == 7
+            for row in result['batch']['rows']:
+                assert row['status'] == 'CREATED'
+                state = 'BLOCKED' if row['itemIndex'] % 10 == 0 else 'SENT'
+                orders[row['orderId']] = (row['receipt'], state)
+            code, replay = timed('POST_orders_70_replay', 'POST', '/orders', xml, headers)
+            assert code == 200 and replay['batch']['rows'] == [row | {'status': 'REPLAY'} for row in result['batch']['rows']]
+        assert len(orders) == 700
+        assert len({receipt for receipt, _ in orders.values()}) == 700
+        assert sum(state == 'BLOCKED' for _, state in orders.values()) == 70
+        last = max(key for key, (_, state) in orders.items() if state == 'SENT')
+        submitted = time.perf_counter()
+        assert await_state(port, last, 'SENT', timeout=30) == orders[last][0]
+        drain = time.perf_counter() - submitted
+
+        def lookup(key):
+            code, result = timed('GET_order', 'GET', '/orders/' + key)
+            assert code == 200 and (result['receipt'], result['status']) == orders[key]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lookup, orders))
+        for n in range(20):
+            headers = {'Idempotency-Key': f'export-load-{n}'}
+            code, result = timed('POST_exports_new', 'POST', '/exports', headers=headers)
+            assert code == 201 and result['status'] == 'SENT'
+            receipt = result['receipt']
+            reports.add(receipt)
+            code, replay = timed('POST_exports_replay', 'POST', '/exports', headers=headers)
+            assert code == 200 and replay['status'] == 'SENT' and replay['receipt'] == receipt
+
+    files = set(drop.iterdir()) - existing
+    assert len(files) == len(reports) == 20
+    for file in files:
+        receipt = file.name.split('_')[1]
+        reports.remove(receipt)
+        rows = [f"{receipt},{key},{'paper' if state == 'SENT' else 'folder'},2500\r\n"
+                for key, (_, state) in sorted(orders.items())]
+        assert file.read_bytes() == ('report_id,order_id,item_id,price\r\n' + ''.join(rows)).encode()
+    print(f'{database} shipment interval=2s sent=630 blocked=70 drain={drain:.3f}s')
+    for label, times in timings.items():
+        times.sort()
+        p95 = times[math.ceil(len(times) * .95) - 1]
+        print(f'{database} {label} n={len(times)} median={statistics.median(times):.2f}ms '
+              f'p95={p95:.2f}ms max={times[-1]:.2f}ms')
+    return options['ORDER_EAI_APPLICANT_KEY']
 
 
 def run(work, database=None):
@@ -237,12 +308,15 @@ def run(work, database=None):
             assert code == 409 and duplicate['status'] == 'UNCERTAIN'
             assert duplicate['receipt'] == job['receipt']
         assert commands.count('NLST') == 8
-        assert commands.count('STOR') == 4 and not set(commands).intersection({'STOU', 'APPE', 'DELE', 'RETR', 'RNFR', 'RNTO'})
+        assert commands.count('STOR') == 4
+        load_key = measure_endpoints(work / 'load', options, drop)
+        assert commands.count('STOR') == 24 and not set(commands).intersection({'STOU', 'APPE', 'DELE', 'RETR', 'RNFR', 'RNTO'})
     finally:
         stopped.set()
         thread.join(3)
         assert not thread.is_alive() and not failures, 'FTP fixture did not stop cleanly'
     print('PASS: 주문 4건, 배송 3건, 배송 보류 1건, CSV 4행, 요청 재전송과 충돌, 중복 실행 차단, FTP 거절과 응답 유실, CSV 내용과 파일명, 처리 로그')
+    return load_key
 
 
 if __name__ == '__main__':

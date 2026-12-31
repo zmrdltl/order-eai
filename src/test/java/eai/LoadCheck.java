@@ -139,6 +139,21 @@ class LoadCheck {
         var shipmentRows = mapping(shipments.db(), "SHIPMENT_TB", orders.applicantKey());
         assertEquals(expectedRows, shipmentRows.size());
         assertEquals(mapping(orders.db(), "ORDER_TB", orders.applicantKey()), shipmentRows);
+        for (int code : new int[] {201, 200, 409}) {
+            var samples = java.util.stream.IntStream.range(0, size)
+                    .filter(n -> actual[n] == code)
+                    .mapToLong(n -> latency[n])
+                    .sorted()
+                    .toArray();
+            System.out.printf(
+                    Locale.ROOT,
+                    "%s POST /orders clients=%d code=%d n=%d p95=%.2fms%n",
+                    mode,
+                    workers,
+                    code,
+                    samples.length,
+                    percentile(samples, 95));
+        }
         Arrays.sort(latency);
         System.out.printf(
                 Locale.ROOT,

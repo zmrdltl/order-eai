@@ -40,7 +40,9 @@ class OracleLoadCheck {
                     run(db, clients, 360, "pool round=" + round);
                 }
             }
-            run(db, 8, 1200, "pool");
+            for (int round = 1; round <= 3; round++) {
+                run(db, 8, 1200, "pool round=" + round);
+            }
             var orders = new OrderRepository(db.orders(), "run_" + UUID.randomUUID());
             load.live(orders, new ShipmentRepository(db.shipments()), 2000, root, "ORACLE_BENCH");
         }

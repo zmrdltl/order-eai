@@ -162,7 +162,17 @@ def verify(baseline):
         if baseline:
             return
         with tempfile.TemporaryDirectory() as folder:
-            ftp_smoke.run(Path(folder), settings)
+            load_key = ftp_smoke.run(Path(folder), settings)
+        assert re.fullmatch('load_[a-f0-9]{16}', load_key)
+        # HTTP로 확인한 배송 상태를 별도 DB에 실제로 저장된 행과 대조한다.
+        sent = query(instances["ORDERS"], f"""select cast(ORDER_ID||' '||ITEM_ID||' '||asciistr(ADDRESS) as varchar2(150))
+from EAI_OWNER.ORDER_TB where APPLICANT_KEY='{load_key}' and STATUS='SENT' order by ORDER_ID;""")
+        shipped = query(instances["SHIPMENTS"], f"""select cast(ORDER_ID||' '||ITEM_ID||' '||asciistr(ADDRESS) as varchar2(150))
+from EAI_OWNER.SHIPMENT_TB where APPLICANT_KEY='{load_key}' order by ORDER_ID;""")
+        assert len(sent.splitlines()) == 630 and sent == shipped
+        assert query(instances["ORDERS"], f"""select count(*)||' '||count(case when STATUS='BLOCKED' then 1 end)
+from EAI_OWNER.ORDER_TB where APPLICANT_KEY='{load_key}';""").split() == ['700', '70']
+        print("Oracle 두 곳에서 배송 반영 630건의 주문번호·상품번호·주소와 보류 70건을 확인했습니다.")
         for side, container in instances.items():
             expected = "4" if side == "ORDERS" else "3"
             counts = query(container, f"""select count(*)||' '||count({CREATED[side]})
